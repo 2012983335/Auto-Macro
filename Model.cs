@@ -38,6 +38,11 @@ public sealed partial class AxisDocument
     public long BattleStartOffsetMs { get; set; }
     public EndCheckMode EndMode { get; set; }
     public long EndWaitMs { get; set; } = 2000;
+    public string PositionNotes { get; set; } = "";
+    public string CardNotes { get; set; } = "";
+    public string ScoreNotes { get; set; } = "";
+    public string ManualGuideText { get; set; } = "";
+    public GuideDisplayOptions GuideDisplay { get; set; } = new();
 
     public static long Parse(string value)
     {

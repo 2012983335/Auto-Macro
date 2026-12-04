@@ -72,8 +72,15 @@ internal sealed partial class MainForm
         }
         Field("总时长", total, 58); Field("收轴剩余", end, 140); Field("次数上限", count, 222);
         BuildEndControls(settings);
-        sidebar.AutoScroll=true;
-        sidebar.Controls.Add(settings);
+        var sidebarTabs=new TabControl {Dock=DockStyle.Fill};
+        var settingsPage=new TabPage("执行设置") {AutoScroll=true};
+        var notesPage=new TabPage("随轴记录");
+        settingsPage.Controls.Add(settings);
+        notesPage.Controls.Add(BuildNotesControls());
+        sidebarTabs.TabPages.Add(settingsPage);sidebarTabs.TabPages.Add(notesPage);
+        var guidePage=new TabPage("轴文本显示");
+        guidePage.Controls.Add(BuildGuideControls());sidebarTabs.TabPages.Add(guidePage);
+        sidebar.Controls.Add(sidebarTabs);
         layout.Controls.Add(sidebar, 0, 1);
 
         var editor = new GlassPanel { Dock = DockStyle.Fill, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12), Tint = Color.FromArgb(130, 255, 255, 255) };
@@ -229,5 +236,6 @@ internal sealed class AcademyButton : Button
         TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Enabled ? ForeColor : SystemColors.GrayText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }
+
 
 

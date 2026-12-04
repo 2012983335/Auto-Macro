@@ -8,6 +8,7 @@ internal static class Program
     static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        if (args.Contains("--guide-self-test")) { GuideChecks.Run(); return; }
         if (args.Contains("--self-test")) { SelfTest.Run(args.Skip(1).ToArray()); return; }
         if (args.Contains("--ui-self-test")) { MainForm.CheckEditor(); return; }
         if (args.Contains("--large-axis-test")) { MainForm.CheckLargeAxis(); return; }
@@ -56,6 +57,7 @@ internal sealed partial class MainForm : Form
             if(fileBusy) {e.Cancel=true;status.Text="正在读写轴文件，请等待完成后关闭。";return;}
             if (runner != null) { e.Cancel = true; Guard(() => runner.Stop()); status.Text = "停止后可关闭窗口"; return; }
             if (recording) StopRecording();
+            StopGuide();
             recorder.Dispose(); displayTimer.Dispose(); overlay.Close(); overlay.Dispose();
 
         };
@@ -64,6 +66,7 @@ internal sealed partial class MainForm : Form
     {
         Guard(() =>
         {
+            if(guideOverlay!=null) {if(key==3) StopGuide();return;}
             switch(key)
             {
                 case 1: if(recording) StopRecording(); else StartRecording(); break;
@@ -75,12 +78,14 @@ internal sealed partial class MainForm : Form
         });
     }
     private void Guard(Action action) { try { action(); } catch (Exception ex) { status.Text = ex.Message; overlay.SetMessage(ex.Message); } }
-    private void Idle() { if (runner != null || recording || fileBusy) throw new InvalidOperationException("请先停止录制或回放。"); }
+    private void Idle() { if (runner != null || recording || fileBusy || guideOverlay!=null) throw new InvalidOperationException("请先停止录制、回放或手动提示。"); }
     private void ReadFields()
     {
         document.Total = total.Text;
         document.End = end.Text;
-        document.Version=4; ReadEndControls();
+        document.Version=4; ReadEndControls(); ReadNotes();
+        document.ManualGuideText=guideText.Text;
+        document.GuideDisplay=document.GuideDisplay with {ManualPageBreaks=guidePagingMode.SelectedIndex==1};
     }
     private void Bind()
     {
@@ -89,7 +94,9 @@ internal sealed partial class MainForm : Form
         grid.CurrentCell=null;
         document.MigrateSkills(); grid.RowCount=document.Events.Count; grid.Invalidate();
 
-        BindEndControls();
+        BindEndControls(); BindNotes();
+        guideText.Text=document.ManualGuideText;
+        guidePagingMode.SelectedIndex=document.GuideDisplay.ManualPageBreaks?1:0;
         
     }
     private async void Open()
@@ -159,6 +166,7 @@ internal sealed partial class MainForm : Form
         SetEditorsReadOnly(true); worker = new Thread(runner.Run) { IsBackground = true, Name = "Axis playback" }; worker.Start();
     }
 }
+
 
 
 

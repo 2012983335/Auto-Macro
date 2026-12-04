@@ -63,6 +63,7 @@ internal sealed class Recorder : IDisposable
     private readonly nint keyboardHandle, mouseHandle;
     public Action<AxisEvent>? Captured;
     public Action<int>? ControlKey;
+
     private readonly HashSet<uint> controlKeysHeld = [];
     public Recorder()
     {
@@ -102,3 +103,4 @@ internal sealed class Recorder : IDisposable
     }
     public void Dispose() { if (keyboardHandle != 0) Native.UnhookWindowsHookEx(keyboardHandle); if (mouseHandle != 0) Native.UnhookWindowsHookEx(mouseHandle); }
 }
+

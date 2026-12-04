@@ -24,6 +24,9 @@ internal sealed partial class MainForm
     private void SetEditorsReadOnly(bool value)
     {
         grid.ReadOnly=true;
+        guideText.ReadOnly=value;
+        guidePagingMode.Enabled=!value;
+        positionNotes.ReadOnly=value;cardNotes.ReadOnly=value;scoreNotes.ReadOnly=value;
         total.Enabled=!value;count.Enabled=!value;endMode.Enabled=!value;
         end.Enabled=!value && endMode.SelectedIndex==0;
         endWait.Enabled=!value && endMode.SelectedIndex==1;

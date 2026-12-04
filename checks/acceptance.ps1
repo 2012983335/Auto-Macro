@@ -4,7 +4,7 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('BAAxisReview-' + [Guid]::NewGu
 New-Item -ItemType Directory -Path $scratch | Out-Null
 $sdk = Join-Path $env:LOCALAPPDATA 'BAAxis/dotnet/dotnet.exe'
 if (-not (Test-Path $sdk)) { $sdk = (Get-Command dotnet).Source }
-foreach ($name in @('Model.cs', 'Runner.cs', 'SelfTest.cs', 'RestartDetection.cs', 'SkillPlan.cs', 'UnifiedAxis.cs')) {
+foreach ($name in @('Model.cs', 'GuideDisplayOptions.cs', 'Runner.cs', 'SelfTest.cs', 'RestartDetection.cs', 'SkillPlan.cs', 'UnifiedAxis.cs')) {
     Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination $scratch
 }
 # Intercept the final SendInput boundary in a temporary copy. No input reaches Windows.
@@ -33,4 +33,5 @@ try {
     Write-Output "Acceptance exit code $result. Temporary project $scratch"
 } finally { Pop-Location }
 exit $result
+
 
