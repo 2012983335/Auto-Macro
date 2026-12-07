@@ -13,9 +13,17 @@
     <Product>Auto-宏</Product>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Assets/student-names.json" LogicalName="BAAxis.StudentNames" />
     <EmbeddedResource Include="Assets/background.png" />
     <EmbeddedResource Include="Assets/app-icon.png" />
     <EmbeddedResource Include="Assets/app.ico" LogicalName="BAAxis.Assets.app.ico" />
+    <EmbeddedResource Include="Assets/GuideRecognition/*.png" LogicalName="BAAxis.GuideRecognition.%(Filename)%(Extension)" />
     <EmbeddedResource Include="Assets/restart-menu.png" LogicalName="BAAxis.Assets.restart-menu.png" />
+    <EmbeddedResource Include="Assets/AutoHotkey/AutoHotkey64.exe" LogicalName="BAAxis.AutoHotkey64" />
+    <EmbeddedResource Include="Assets/AutoHotkey/license.txt" LogicalName="BAAxis.AutoHotkeyLicense" />
+    <EmbeddedResource Include="Assets/AutoHotkey/NOTICE.txt" LogicalName="BAAxis.AutoHotkeyNotice" />
+    <EmbeddedResource Include="Assets/AutoHotkey/AutoHotkey-2.0.27-source.zip" LogicalName="BAAxis.AutoHotkeySource" />
+    <Content Include="Assets/AutoHotkey/NOTICE.txt;Assets/AutoHotkey/license.txt;Assets/AutoHotkey/AutoHotkey-2.0.27-source.zip"
+             Link="third-party/AutoHotkey/%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

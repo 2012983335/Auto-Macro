@@ -38,6 +38,7 @@ internal static class Acceptance
         Test("Delayed battle marker rebases subsequent inputs and post-action wait", DelayedMarker);
         Test("Replay recorded prefix each round; end check only opens and closes Esc menu", RecordedPrefix);
         Test("100-pass event order, overlap and scheduler timing", Timing);
+        Test("Z/X/C compatibility recording replays alone and releases on stop", AhkReplay);
         Test("Release continues after one key-up fails", FailedRelease);
         Test("Second-round Space hold survives skip-confirm cleanup", SpaceCollision);
         Test("Repeated restart during restart procedure remains active", RepeatedRestart);
@@ -85,6 +86,11 @@ internal static class Acceptance
             finally {Marshal.FreeHGlobal(pointer);}
         }
         Key(0x75,0);Key(0x75,0);Key(0x75,128);Key(0x75,0);Key(0x75,128);
+        for (uint vk = 0x75; vk <= 0x78; vk++)
+        {
+            Key(vk, 16);
+            Key(vk, 16 | 128);
+        }
         Key(0x76,16,Native.Marker);Key(0x76,0);Key(0x76,128);Key(0x77,0);Key(0x77,128);Key(0x78,0);Key(0x78,128);
         Require(received.SequenceEqual(new[]{1,1,2,3,4}),"Hotkey mapping or repeat suppression failed");
     }
@@ -255,6 +261,52 @@ internal static class Acceptance
         Require(events[^1].Action==ActionKind.Wheel && events[^1].Delta==-120,"Recorder wheel sign mismatch");
     }
     private static Thread Start(Runner runner) { var t = new Thread(runner.Run) { IsBackground = true }; t.Start(); return t; }
+    private static void AhkReplay()
+    {
+        var doc = new AxisDocument { Total = "00:01.000", EndMode = EndCheckMode.AfterLastAction, EndWaitMs = 0 };
+        for (int slot = 0; slot < 3; slot++)
+        {
+            int start = slot * 250;
+            string trigger = (44 + slot).ToString(), card = (2 + slot).ToString();
+            doc.Events.AddRange([
+                Key(start, true, trigger), Key(start + 20, true, card), Key(start + 54, false, card),
+                new() { Action = ActionKind.MouseDown, Code = "Left", X = 900 + slot, Y = 540, Remaining = AxisDocument.Format(1000 - start - 88) },
+                new() { Action = ActionKind.MouseUp, Code = "Left", X = 900 + slot, Y = 540, Remaining = AxisDocument.Format(1000 - start - 122) },
+                Key(start + 156, false, trigger)
+            ]);
+        }
+        doc = System.Text.Json.JsonSerializer.Deserialize<AxisDocument>(
+            System.Text.Json.JsonSerializer.Serialize(doc, AxisDocument.JsonOptions))!;
+        var output = new List<AxisEvent>();
+        var times = new List<double>();
+        var clock = Stopwatch.StartNew();
+        var runner = new Runner(doc, 1, e => { Native.Send(e); output.Add(e); times.Add(clock.Elapsed.TotalMilliseconds); });
+        runner.Status = message => { if (message.StartsWith("执行第 1/1 轮")) Thread.Sleep(150); };
+        Require(Start(runner).Join(2500), "Compatibility replay did not finish");
+        Require(output.Select(e => (e.Action, e.Code, e.X, e.Y)).SequenceEqual(
+            doc.Events.Select(e => (e.Action, e.Code, e.X, e.Y))), "Lost, duplicated, or reordered an input");
+        for (int row = 0; row < output.Count; row += 6)
+            for (int gap = 1; gap <= 3; gap++)
+                Require(times[row + gap + 1] - times[row + gap] >= 1000d / 60, "Key/click hold or gap fell below one 60Hz frame");
+
+        doc.Events[4].Remaining = AxisDocument.Format(100);
+        doc.Events[5].Remaining = AxisDocument.Format(90);
+        doc.Events.RemoveRange(6, doc.Events.Count - 6);
+        using var mouseHeld = new ManualResetEventSlim();
+        var released = new List<string>();
+        var stopped = new Runner(doc, 1, e =>
+        {
+            Native.Send(e);
+            if (e.Action == ActionKind.MouseDown) mouseHeld.Set();
+            if (e.Action is ActionKind.KeyUp or ActionKind.MouseUp) released.Add(e.Code);
+        });
+        var thread = Start(stopped);
+        try { Require(mouseHeld.Wait(1500), "Click never reached held state"); }
+        finally { stopped.Stop(); }
+        Require(thread.Join(1500), "Stop did not finish");
+        Require(released.Count == 3 && released.Contains("44") && released.Contains("Left"), "Stop left a key or mouse button held");
+    }
+
     private static void Timing()
     {
         double maxError = 0; int late = 0;

@@ -5,6 +5,7 @@ namespace BAAxis;
 
 public enum ActionKind { KeyDown, KeyUp, MouseDown, MouseUp, Move, Wheel, SelectStudent, MouseClick }
 public enum EndCheckMode { Remaining, AfterLastAction }
+public sealed record StudentAlias(string From,string To);
 
 public sealed class AxisEvent
 {
@@ -28,6 +29,7 @@ public sealed partial class AxisDocument
         var copy=(AxisDocument)MemberwiseClone();
         copy.Events=Events.Select(e=>e.Snapshot()).ToList();
         copy.Students=Students.ToList();
+        copy.StudentAliases=(StudentAliases??[]).ToList();
         copy.Skills=Skills.Select(s=>new SkillAction { SelectRemaining=s.SelectRemaining,ReleaseRemaining=s.ReleaseRemaining,StudentId=s.StudentId,X=s.X,Y=s.Y }).ToList();
         return copy;
     }
@@ -42,6 +44,7 @@ public sealed partial class AxisDocument
     public string CardNotes { get; set; } = "";
     public string ScoreNotes { get; set; } = "";
     public string ManualGuideText { get; set; } = "";
+    public List<StudentAlias> StudentAliases { get; set; } = [];
     public GuideDisplayOptions GuideDisplay { get; set; } = new();
 
     public static long Parse(string value)

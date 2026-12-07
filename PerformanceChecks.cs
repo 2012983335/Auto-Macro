@@ -33,15 +33,21 @@ internal sealed partial class MainForm
             recordingWatch.Restart();form.StopRecording();
             Require(form.document.Events.Count==100002 && form.document.Events[^1].X==99999%1920,"Recording stop lost held-mouse events");
             results.Add($"PASS actual capture/stop entry points: 100,000 idle moves discarded, 100,000 held-mouse moves plus down/up retained, stop+bind {recordingWatch.Elapsed.TotalMilliseconds:F1}ms.");
+            var unchangedAliasInput = form.aliasInputs[0];
             foreach(int count in new[]{100000,600000})
             {
                 var events=new List<AxisEvent>(count);
                 for(int i=0;i<count;i++) events.Add(new() {Action=ActionKind.Move,Remaining=AxisDocument.Format(600000-i),X=i%1920,Y=i%1080});
                 form.document=new AxisDocument {Total="10:00.000",Events=events};
-                var watch=Stopwatch.StartNew();form.Bind();form.Update();
+                using var process = Process.GetCurrentProcess();
+                var cpu = process.TotalProcessorTime;
+                var watch=Stopwatch.StartNew();form.Bind();
+                double beforePaint = watch.Elapsed.TotalMilliseconds;
+                form.Update();
                 double bind=watch.Elapsed.TotalMilliseconds;
                 Require(form.grid.VirtualMode && form.grid.RowCount==count,"Virtual row count differs from recording");
-                Require(bind<1500,$"Binding {count} rows blocked UI for {bind:F0}ms");
+                Require(ReferenceEquals(form.aliasInputs[0], unchangedAliasInput), "Rebinding an axis recreated unchanged alias inputs");
+                Require(bind<1500,$"Binding {count} rows blocked UI for {bind:F0}ms (before paint {beforePaint:F0}ms, process CPU {(process.TotalProcessorTime-cpu).TotalMilliseconds:F0}ms)");
                 int middle=count/2;
                 form.grid.CurrentCell=form.grid.Rows[middle].Cells[form.grid.Columns["X"]!.Index];
                 Require(form.grid.ReadOnly && !form.grid.BeginEdit(false),"Recorded rows must be readonly");
@@ -61,7 +67,8 @@ internal sealed partial class MainForm
                 watch.Restart();form.MarkBattleStart();double mark=watch.Elapsed.TotalMilliseconds;
                 Require(form.document.BattleStartOffsetMs==1000 && form.document.Events[1000].IsBattleStart,"Long-axis marker was not applied");
                 watch.Restart();form.ShiftBattleOrigin(0,null);double clear=watch.Elapsed.TotalMilliseconds;
-                Require(form.document.Events[0].Remaining=="10:00.000" && mark<1500 && clear<1500,"Long-axis origin edit stalled or changed time");
+                Require(form.document.Events[0].Remaining=="10:00.000" && mark<1500 && clear<1500,
+                    $"Long-axis origin edit at {count:N0} rows: mark {mark:F0}ms, clear {clear:F0}ms, first event {form.document.Events[0].Remaining}");
                 results.Add($"PASS {count:N0} events: mark battle origin {mark:F1}ms, clear origin {clear:F1}ms, original timestamp restored.");
             }
             results.Add("Synthetic data. No input was sent to the game. Fixtures: "+directory);

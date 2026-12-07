@@ -1,0 +1,4 @@
+AutoHotkey v2.0.27, unmodified Windows x64 runtime
+Binary and license: https://github.com/AutoHotkey/AutoHotkey/releases/tag/v2.0.27
+Corresponding source: https://github.com/AutoHotkey/AutoHotkey/archive/refs/tags/v2.0.27.zip
+SHA-256: AD0EE07A2AFFB5D09B1FB1C8631E8D54F2D098090CA52EFCC48F6AEDE347C86C

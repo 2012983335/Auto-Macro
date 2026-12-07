@@ -1,21 +1,43 @@
 using System.Drawing.Drawing2D;
 using System.Reflection;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 
 namespace BAAxis;
 
 internal sealed partial class MainForm
 {
     private static readonly Color Ink = Color.FromArgb(43, 70, 94);
-    private static readonly Color Cyan = Color.FromArgb(0, 166, 222);
     private Bitmap? backdrop;
-    private readonly Image artwork = LoadArtwork();
+    private nint backdropDc, backdropHandle, backdropPrevious;
+    [DllImport("gdi32.dll")] private static extern nint CreateCompatibleDC(nint source);
+    [DllImport("gdi32.dll")] private static extern nint SelectObject(nint dc, nint obj);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(nint dc);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint obj);
+    [DllImport("gdi32.dll")] private static extern bool BitBlt(nint target, int x, int y, int width, int height, nint source, int left, int top, uint operation);
+    private readonly Image artwork = LoadBackdropArtwork();
 
-    private static Image LoadArtwork(string name="background.png")
+    private static Image LoadArtwork(string name)
     {
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("BAAxis.Assets."+name)!;
         using var image = Image.FromStream(stream);
         return new Bitmap(image);
+    }
+
+    private static Bitmap LoadBackdropArtwork()
+    {
+        using var original = LoadArtwork("background.png");
+        // Prepare the 1080p wallpaper once instead of resampling the original after each resize.
+        const int width = 1920;
+        int height = (int)Math.Round((double)original.Height * width / original.Width);
+        var image = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using var graphics = Graphics.FromImage(image);
+        graphics.Clear(Color.FromArgb(239, 248, 253));
+        graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        graphics.DrawImage(original, 0, 0, width, height);
+        using var wash = new SolidBrush(Color.FromArgb(35, 250, 253, 255));
+        graphics.FillRectangle(wash, 0, 0, width, height);
+        return image;
     }
 
     private void InitializeThemeLayout()
@@ -32,12 +54,11 @@ internal sealed partial class MainForm
         DoubleBuffered = true;
         BackColor = Color.FromArgb(239, 248, 253);
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Padding = new Padding(24, 12, 24, 16), ColumnCount = 2, RowCount = 3 };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 312));
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Padding = new Padding(24, 12, 24, 16), ColumnCount = 1, RowCount = 3 };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 86));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
 
         var header = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(0, 0, 0, 18) };
         var appBadge=new PictureBox {Image=LoadArtwork("app-icon.png"),SizeMode=PictureBoxSizeMode.Zoom,Location=new Point(0,6),Size=new Size(52,52),BackColor=Color.Transparent};
@@ -51,15 +72,33 @@ internal sealed partial class MainForm
             button.Click += (_, _) => Guard(action);
             host.Controls.Add(button);
         }
-        AddButton(files, "新建", () => { Idle(); document = new(); filePath = null; Bind(); });
+        AddButton(files, "新建", NewAxis);
         AddButton(files, "打开", Open);
         AddButton(files, "保存", Save, true);
         AddButton(files, "另存", () => { filePath = null; Save(); });
         header.Controls.Add(files);
-        layout.Controls.Add(header, 0, 0); layout.SetColumnSpan(header, 2);
+        macroNavigation.SetBounds(231, 16, 112, 42);
+        guideNavigation.SetBounds(351, 16, 132, 42);
+        clickNavigation.SetBounds(491, 16, 116, 42);
+        macroNavigation.Click += (_, _) => Guard(() => SelectWorkspace(false));
+        guideNavigation.Click += (_, _) => Guard(() => SelectWorkspace(true));
+        header.Controls.Add(macroNavigation);
+        header.Controls.Add(guideNavigation);
+        clickNavigation.Click += (_, _) => Guard(() => SelectWorkspace(false, showClicks: true));
+        header.Controls.Add(clickNavigation);
+        layout.Controls.Add(header, 0, 0);
+
+        var workspace = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+        macroWorkspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 312));
+        macroWorkspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        macroWorkspace.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        workspace.Controls.Add(macroWorkspace);
+        workspace.Controls.Add(guideWorkspace);
+        workspace.Controls.Add(BuildClickWorkspace());
+        layout.Controls.Add(workspace, 0, 1);
 
         var sidebar = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = new Padding(0, 0, 20, 12) };
-        var settings = new GlassPanel { Dock = DockStyle.Top, Height = 326, Padding = new Padding(20), Tint = Color.FromArgb(210, 255, 255, 255) };
+        var settings = new SectionPanel { Dock = DockStyle.Top, Height = 326, Padding = new Padding(20) };
         settings.Controls.Add(new Label { Text = "执行设置", AutoSize = true, Location = new Point(20, 18), Font = new Font(Font, FontStyle.Bold) });
         void Field(string label, Control control, int y)
         {
@@ -72,42 +111,61 @@ internal sealed partial class MainForm
         }
         Field("总时长", total, 58); Field("收轴剩余", end, 140); Field("次数上限", count, 222);
         BuildEndControls(settings);
-        var sidebarTabs=new TabControl {Dock=DockStyle.Fill};
         var settingsPage=new TabPage("执行设置") {AutoScroll=true};
-        var notesPage=new TabPage("随轴记录");
         settingsPage.Controls.Add(settings);
-        notesPage.Controls.Add(BuildNotesControls());
-        sidebarTabs.TabPages.Add(settingsPage);sidebarTabs.TabPages.Add(notesPage);
-        var guidePage=new TabPage("轴文本显示");
-        guidePage.Controls.Add(BuildGuideControls());sidebarTabs.TabPages.Add(guidePage);
-        sidebar.Controls.Add(sidebarTabs);
-        layout.Controls.Add(sidebar, 0, 1);
+        sharedNotes = BuildNotesControls();
+        recordingNotesPage.Controls.Add(sharedNotes);
+        recordingTabs.TabPages.Add(settingsPage);recordingTabs.TabPages.Add(recordingNotesPage);
+        sidebar.Controls.Add(recordingTabs);
+        macroWorkspace.Controls.Add(sidebar, 0, 0);
 
-        var editor = new GlassPanel { Dock = DockStyle.Fill, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12), Tint = Color.FromArgb(130, 255, 255, 255) };
-        var caption = new GlassPanel { Dock = DockStyle.Top, Height = 52, Tint = Color.FromArgb(225, 255, 255, 255) };
+        var editor = new SectionPanel { Dock = DockStyle.Fill, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12) };
+        var caption = new SectionPanel { Dock = DockStyle.Top, Height = 52 };
         caption.Controls.Add(new Label { Text = "录制操作（只读）", AutoSize = true, Location = new Point(18, 15), BackColor = Color.Transparent, Font = new Font(Font, FontStyle.Bold) });
         caption.Controls.Add(new Label { Text = "剩余时间 · 分:秒.毫秒", Dock = DockStyle.Right, Width = 220, TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent, ForeColor = Color.FromArgb(93, 118, 138) });
         StyleGrid();
         editor.Controls.Add(BuildAxisTabs()); editor.Controls.Add(caption);
-        layout.Controls.Add(editor, 1, 1);
+        macroWorkspace.Controls.Add(editor, 1, 0);
+
+        var guideColumns = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = Color.Transparent };
+        guideColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+        guideColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 32));
+        guideColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 26));
+        guideColumns.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        void AddGuideSection(string heading, Control content, int column)
+        {
+            var card = new SectionPanel { Dock = DockStyle.Fill, Padding = new Padding(10), Margin = new Padding(column == 0 ? 0 : 8, 0, 0, 12) };
+            card.Controls.Add(content);
+            card.Controls.Add(new Label { Text = heading, Dock = DockStyle.Top, Height = 36, Font = new Font(Font, FontStyle.Bold) });
+            guideColumns.Controls.Add(card, column, 0);
+        }
+        var guideTextPage = new TabPage("轴文本") { Padding = new Padding(3) };
+        guideTextPage.Controls.Add(BuildGuideControls());
+        guideTabs.TabPages.Add(guideTextPage);
+        guideTabs.TabPages.Add(guideNotesPage);
+        AddGuideSection("轴文本与记录", guideTabs, 0);
+        AddGuideSection("显示与按键设置", BuildGuideSettings(), 1);
+        AddGuideSection("名字映射", BuildStudentAliasControls(), 2);
+        guideWorkspace.Controls.Add(guideColumns);
 
         var footerColor = Color.FromArgb(247, 251, 255);
-        var footer = new GlassPanel { Dock = DockStyle.Fill, Padding = new Padding(16, 10, 16, 10), Margin = Padding.Empty, BackColor = footerColor, Tint = Color.Transparent };
-        var footerContent = new BufferedTablePanel { Dock = DockStyle.Fill, BackColor = footerColor, RowCount = 3, ColumnCount = 1 };
-        footerContent.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
-        footerContent.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-        footerContent.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        timer.ForeColor = Cyan; timer.Font = new Font(Font, FontStyle.Bold); timer.Margin = Padding.Empty;
-        timer.AutoSize = false; timer.Dock = DockStyle.Fill; timer.BackColor = footerColor;
-        status.Margin = Padding.Empty; status.AutoEllipsis = true; status.AutoSize = false; status.Dock = DockStyle.Fill;
-        status.BackColor = footerColor;
-        var help = new BufferedLabel { Text = "录下前置重开和战斗操作，结束后选中跳过动画的确认键行，标记开战零点。", Dock = DockStyle.Fill, BackColor = footerColor, AutoEllipsis = true, ForeColor = Color.FromArgb(93, 118, 138), Font = new Font(Font.FontFamily, 9), Margin = Padding.Empty };
-        footerContent.Controls.Add(timer, 0, 0); footerContent.Controls.Add(status, 0, 1); footerContent.Controls.Add(help, 0, 2);
-        footer.Controls.Add(footerContent);
-        layout.Controls.Add(footer, 0, 2); layout.SetColumnSpan(footer, 2);
+        status.Margin = Padding.Empty; status.AutoEllipsis = true; status.Dock = DockStyle.Fill;
+        status.BackColor = footerColor; status.Padding = new Padding(12, 0, 12, 0); status.TextAlign = ContentAlignment.MiddleLeft;
+        statusHost.Dock = DockStyle.Fill;
+        statusHost.BackColor = footerColor;
+        statusHost.Controls.Add(status);
+        layout.Controls.Add(statusHost, 0, 2);
         Controls.Add(layout);
-        Resize += (_, _) => { backdrop?.Dispose(); backdrop = null; Invalidate(true); };
-        Disposed += (_, _) => { backdrop?.Dispose(); artwork.Dispose(); appBadge.Image?.Dispose(); Icon?.Dispose(); };
+        ResizeEnd += (_, _) =>
+        {
+            if (!resizing) return;
+            resizing = false;
+            DoubleBuffered = true;
+            ResumeLayout(performLayout: true);
+            RefreshBackdrop();
+        };
+        ClientSizeChanged += (_, _) => { if (!resizing) RefreshBackdrop(); };
+        Disposed += (_, _) => { DisposeBackdrop(); artwork.Dispose(); appBadge.Image?.Dispose(); Icon?.Dispose(); };
         ResumeLayout();
     }
 
@@ -128,42 +186,107 @@ internal sealed partial class MainForm
         grid.RowHeadersBorderStyle = DataGridViewHeaderBorderStyle.Single;
     }
 
+    private bool resizing;
+    private bool sizingLoop;
+
+    private void BeginInteractiveResize()
+    {
+        if (!sizingLoop || resizing) return;
+        resizing = true;
+        DoubleBuffered = false;
+        SuspendLayout();
+    }
+
+    private void RefreshBackdrop()
+    {
+        if (backdrop?.Size == ClientSize) return;
+        DisposeBackdrop();
+        InvalidateWallpaper(this);
+    }
+
+    private static void InvalidateWallpaper(Control control)
+    {
+        control.Invalidate();
+        foreach (Control child in control.Controls)
+            if (child.Visible && child.BackColor.A < 255) InvalidateWallpaper(child);
+    }
+
+    private void DisposeBackdrop()
+    {
+        if (backdropDc != 0)
+        {
+            if (backdropPrevious != 0 && backdropPrevious != -1) SelectObject(backdropDc, backdropPrevious);
+            DeleteDC(backdropDc);
+            backdropDc = 0;
+        }
+        if (backdropHandle != 0)
+        {
+            DeleteObject(backdropHandle);
+            backdropHandle = 0;
+        }
+        backdrop?.Dispose();
+        backdrop = null;
+    }
+
     protected override void OnPaintBackground(PaintEventArgs e)
     {
         if (artwork == null || ClientSize.Width <= 0 || ClientSize.Height <= 0) { base.OnPaintBackground(e); return; }
         if (backdrop == null)
         {
-            backdrop = new Bitmap(ClientSize.Width, ClientSize.Height);
-            using var g = Graphics.FromImage(backdrop);
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            float scale = Math.Max(ClientSize.Width / (float)artwork.Width, ClientSize.Height / (float)artwork.Height);
-            float width = artwork.Width * scale, height = artwork.Height * scale;
-            g.DrawImage(artwork, (ClientSize.Width - width) / 2, (ClientSize.Height - height) / 2, width, height);
-            using var wash = new SolidBrush(Color.FromArgb(35, 250, 253, 255));
-            g.FillRectangle(wash, ClientRectangle);
+            backdrop = new Bitmap(ClientSize.Width, ClientSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(backdrop))
+            {
+                g.Clear(BackColor);
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                float scale = Math.Max(ClientSize.Width / (float)artwork.Width, ClientSize.Height / (float)artwork.Height);
+                float width = artwork.Width * scale, height = artwork.Height * scale;
+                g.DrawImage(artwork, (ClientSize.Width - width) / 2, (ClientSize.Height - height) / 2, width, height);
+            }
+            backdropDc = CreateCompatibleDC(0);
+            if (backdropDc != 0)
+            {
+                backdropHandle = backdrop.GetHbitmap();
+                backdropPrevious = SelectObject(backdropDc, backdropHandle);
+            }
         }
-        e.Graphics.DrawImageUnscaled(backdrop, 0, 0);
+        var exposed = Rectangle.Intersect(e.ClipRectangle, ClientRectangle);
+        var covered = Rectangle.Intersect(exposed, new Rectangle(Point.Empty, backdrop.Size));
+        if (covered != exposed)
+        {
+            using var fill = new SolidBrush(BackColor);
+            if (covered.IsEmpty) e.Graphics.FillRectangle(fill, exposed);
+            else
+            {
+                if (covered.Right < exposed.Right)
+                    e.Graphics.FillRectangle(fill, Rectangle.FromLTRB(covered.Right, exposed.Top, exposed.Right, covered.Bottom));
+                if (covered.Bottom < exposed.Bottom)
+                    e.Graphics.FillRectangle(fill, Rectangle.FromLTRB(exposed.Left, covered.Bottom, exposed.Right, exposed.Bottom));
+            }
+        }
+        if (covered.IsEmpty) return;
+        // WinForms paints a transparent child in parent coordinates using a translation.
+        using var transform = e.Graphics.Transform;
+        var elements = transform.Elements;
+        if (backdropDc != 0 && backdropPrevious != 0 && backdropPrevious != -1 &&
+            elements[0] == 1 && elements[1] == 0 && elements[2] == 0 && elements[3] == 1 &&
+            elements[4] == MathF.Truncate(elements[4]) && elements[5] == MathF.Truncate(elements[5]))
+        {
+            nint target = e.Graphics.GetHdc();
+            try
+            {
+                if (BitBlt(target, covered.X + (int)elements[4], covered.Y + (int)elements[5],
+                    covered.Width, covered.Height, backdropDc, covered.X, covered.Y, 0x00CC0020)) return;
+            }
+            finally { e.Graphics.ReleaseHdc(target); }
+        }
+        e.Graphics.DrawImage(backdrop, covered, covered, GraphicsUnit.Pixel);
     }
 
-    internal void PaintArtwork(Graphics graphics, Control control, Rectangle region)
-    {
-        if (backdrop == null) return;
-        var origin = PointToClient(control.PointToScreen(Point.Empty));
-        graphics.DrawImage(backdrop, region, new Rectangle(origin.X + region.X, origin.Y + region.Y, region.Width, region.Height), GraphicsUnit.Pixel);
-    }
 }
 
-internal sealed class GlassPanel : Panel
+internal sealed class SectionPanel : Panel
 {
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public Color Tint { get; set; } = Color.FromArgb(180, 255, 255, 255);
-    public GlassPanel() { DoubleBuffered = true; BackColor = Color.Transparent; }
-    protected override void OnPaintBackground(PaintEventArgs e)
-    {
-        base.OnPaintBackground(e);
-        using var fill = new SolidBrush(Tint);
-        e.Graphics.FillRectangle(fill, ClientRectangle);
-    }
+    public SectionPanel() { DoubleBuffered = true; BackColor = Color.FromArgb(247, 251, 255); }
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
@@ -180,29 +303,9 @@ internal sealed class BufferedLabel : Label
     }
 }
 
-internal sealed class BufferedTablePanel : TableLayoutPanel
-{
-    public BufferedTablePanel() { DoubleBuffered = true; }
-}
-
 internal sealed class AxisGrid : DataGridView
 {
     public AxisGrid() { DoubleBuffered = true; }
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        int bottom = ColumnHeadersVisible ? ColumnHeadersHeight : 0;
-        int first = Math.Max(0, FirstDisplayedScrollingRowIndex);
-        for (int i = first; i < Rows.Count && Rows[i].Displayed; i++)
-            bottom = Math.Max(bottom, GetRowDisplayRectangle(i, true).Bottom);
-        int right = Controls.OfType<VScrollBar>().FirstOrDefault(s => s.Visible)?.Left ?? ClientSize.Width;
-        int lower = Controls.OfType<HScrollBar>().FirstOrDefault(s => s.Visible)?.Top ?? ClientSize.Height;
-        var empty = Rectangle.FromLTRB(0, bottom, right, lower);
-        if (empty.Height <= 0 || FindForm() is not MainForm form) return;
-        form.PaintArtwork(e.Graphics, this, empty);
-        using var tint = new SolidBrush(Color.FromArgb(145, 249, 253, 255));
-        e.Graphics.FillRectangle(tint, empty);
-    }
 }
 
 internal sealed class AcademyButton : Button
@@ -212,8 +315,8 @@ internal sealed class AcademyButton : Button
     private bool hovered, pressed;
     public AcademyButton()
     {
-        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
-        FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0; BackColor = Color.Transparent;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.Opaque, true);
+        FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0; BackColor = Color.FromArgb(239, 249, 255);
         ForeColor = Color.FromArgb(43, 70, 94); Cursor = Cursors.Hand;
     }
     protected override void OnMouseEnter(EventArgs e) { hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -224,15 +327,13 @@ internal sealed class AcademyButton : Button
     protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
     protected override void OnPaint(PaintEventArgs e)
     {
-        if (FindForm() is MainForm form) form.PaintArtwork(e.Graphics, this, ClientRectangle);
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        Point[] shape = [new(1, 1), new(Width-2, 1), new(Width-2, Height-2), new(1, Height-2)];
         var color = Primary ? Color.FromArgb(91, 213, 251) : Color.FromArgb(239, 249, 255);
         if (hovered || pressed) color = Primary ? Color.FromArgb(41, 192, 242) : Color.FromArgb(211, 240, 254);
         using var brush = new SolidBrush(color);
         var borderColor = Focused ? Color.FromArgb(26, 122, 171) : Primary ? Color.FromArgb(35, 178, 226) : Color.FromArgb(177, 212, 232);
         using var pen = new Pen(borderColor, Focused ? 2 : 1);
-        e.Graphics.FillPolygon(brush, shape); e.Graphics.DrawPolygon(pen, shape);
+        e.Graphics.FillRectangle(brush, ClientRectangle);
+        e.Graphics.DrawRectangle(pen, 1, 1, Width-3, Height-3);
         TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Enabled ? ForeColor : SystemColors.GrayText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 }

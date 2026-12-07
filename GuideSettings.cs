@@ -2,94 +2,158 @@ namespace BAAxis;
 
 internal sealed partial class MainForm
 {
-    private void EditGuideSettings()
+    private readonly NumericUpDown guidePages = new() { Minimum = 1, Maximum = 4 };
+    private readonly NumericUpDown guideFontSize = new() { Minimum = 8, Maximum = 72 };
+    private readonly NumericUpDown guideOpacity = new() { Minimum = 10, Maximum = 100 };
+    private readonly ComboBox guideHandSize = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    private readonly CheckBox guideBackground = new() { Text = "文字背景", AutoSize = true };
+    private readonly CheckBox guideOutline = new() { Text = "黑色描边", AutoSize = true };
+    private readonly Button guideColor = new() { Text = "选择颜色" };
+    private readonly TextBox[] guideBindings = Enumerable.Range(0, 8).Select(_ => new TextBox { ReadOnly = true }).ToArray();
+    private readonly Label[] guideBindingLabels = new[] { "下一页", "上一页", "第 1 页", "第 2 页", "第 3 页", "第 4 页", "锁定 / 解锁", "重置轴进度" }
+        .Select(text => new Label { Text = text, AutoSize = true }).ToArray();
+    private readonly Button guideApply = new() { Text = "保存显示设置", AutoSize = true };
+
+    private Control BuildGuideSettings()
     {
-        if (recording || runner != null || fileBusy) throw new InvalidOperationException("请先结束录制或回放。");
-        var current = (guideOverlay?.SnapshotOptions() ?? document.GuideDisplay) with {ManualPageBreaks=guidePagingMode.SelectedIndex==1};
-        using var dialog = new Form { Text = "轴文本显示设置", ClientSize = new Size(560, 680), StartPosition = FormStartPosition.CenterParent,
-            Font = Font, MinimizeBox = false, MaximizeBox = false, FormBorderStyle = FormBorderStyle.FixedDialog };
-        var panel = new TableLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true, ColumnCount = 2, Padding = new Padding(16) };
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 200));
-        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        void Row(string label, Control input)
+        var host = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        var panel = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2 };
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 43));
+        panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 57));
+        void Row(Control label, Control input)
         {
             int row = panel.RowCount++;
             panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            panel.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(3, 8, 3, 3) }, 0, row);
-            input.Margin = new Padding(3, 4, 3, 4);
-            input.Width = 270;
+            label.Anchor = AnchorStyles.Left;
+            input.Dock = DockStyle.Fill;
+            panel.Controls.Add(label, 0, row);
             panel.Controls.Add(input, 1, row);
         }
-        NumericUpDown Number(string label, int value, int min, int max)
+        void Field(string label, Control input) => Row(new Label { Text = label, AutoSize = true }, input);
+
+        guideHandSize.Items.AddRange(["三张手牌", "五张手牌"]);
+        Field("手牌布局", guideHandSize);
+        Field("平均分页数", guidePages);
+        Field("字号（磅）", guideFontSize);
+        Field("不透明度 %", guideOpacity);
+        Field("文字颜色", guideColor);
+        guideColor.Click += (_, _) =>
         {
-            var input = new NumericUpDown { Minimum = min, Maximum = max, Value = Math.Clamp(value, min, max) };
-            Row(label, input); return input;
-        }
-        var pages = Number("页数（按行平均分配）", current.Pages, 1, 4);
-        pages.Enabled=!current.ManualPageBreaks;
-        if(current.ManualPageBreaks) Row("手动分页",new Label {Text="按写轴区的分页线确定页数，最多 4 页。",AutoSize=true});
-        Row("位置与大小", new Label { Text = "解锁后直接拖动文字区和边缘调整", AutoSize = true });
-        var size = Number("字号", current.FontSize, 8, 72);
-        var opacity = Number("不透明度 %", current.OpacityPercent, 10, 100);
-        var background = new CheckBox { Text = "显示文字背景", Checked = current.Background };
-        Row("背景", background);
-        int color = current.TextColor;
-        var chooseColor = new Button { Text = "选择文字颜色", BackColor = Color.FromArgb(color) };
-        chooseColor.Click += (_, _) =>
-        {
-            using var picker = new ColorDialog { Color = Color.FromArgb(color), FullOpen = true };
-            if (picker.ShowDialog(dialog) == DialogResult.OK) { color = picker.Color.ToArgb(); chooseColor.BackColor = picker.Color; }
+            using var picker = new ColorDialog { Color = guideColor.BackColor, FullOpen = true };
+            if (picker.ShowDialog(this) == DialogResult.OK) SetGuideColor(picker.Color);
         };
-        Row("文字颜色", chooseColor);
-        string[] labels = ["下一页", "上一页", "直达第 1 页", "直达第 2 页", "直达第 3 页", "直达第 4 页", "锁定 / 解锁"];
-        var bindings = new TextBox[7];
-        for (int i = 0; i < bindings.Length; i++)
+        Row(guideBackground, guideOutline);
+        for (int i = 0; i < guideBindings.Length; i++)
         {
-            var input = new TextBox { ReadOnly = true, Tag = current.Hotkeys[i], Text = current.Hotkeys[i] == 0 ? "未绑定" : ((Keys)current.Hotkeys[i]).ToString() };
+            var input = guideBindings[i];
             input.KeyDown += (_, e) =>
             {
                 e.SuppressKeyPress = true;
                 if (e.KeyCode is Keys.ControlKey or Keys.ShiftKey or Keys.Menu) return;
                 int value = e.Modifiers == Keys.None && e.KeyCode is Keys.Back or Keys.Delete ? 0 : (int)e.KeyData;
-                input.Tag = value;
-                input.Text = value == 0 ? "未绑定" : ((Keys)value).ToString();
+                SetGuideBinding(input, value);
             };
-            bindings[i] = input;
-            Row(labels[i], input);
+            Row(guideBindingLabels[i], input);
         }
-        var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 48, FlowDirection = FlowDirection.RightToLeft };
-        var apply = new Button { Text = "应用", AutoSize = true };
-        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
-        GuideDisplayOptions? result = null;
-        apply.Click += (_, _) =>
+        var lookup = new Button { Text = "学生名与别名…", AutoSize = true };
+        lookup.Click += (_, _) => ShowStudentNames();
+        guideApply.Click += (_, _) => Guard(ApplyGuideSettings);
+        Row(lookup, guideApply);
+        host.Controls.Add(panel);
+        return host;
+    }
+
+    private static void SetGuideBinding(TextBox input, int value)
+    {
+        input.Tag = value;
+        input.Text = value == 0 ? "未绑定" : ((Keys)value).ToString();
+    }
+
+    private void SetGuideColor(Color color)
+    {
+        guideColor.BackColor = color;
+        guideColor.ForeColor = color.GetBrightness() < .5 ? Color.White : Color.Black;
+    }
+
+    private void BindGuideSettings()
+    {
+        var options = document.GuideDisplay;
+        guidePages.Value = Math.Clamp(options.Pages, 1, 4);
+        guideFontSize.Value = Math.Clamp(options.FontSize, 8, 72);
+        guideOpacity.Value = Math.Clamp(options.OpacityPercent, 10, 100);
+        guideHandSize.SelectedIndex = options.HandSize == 5 ? 1 : 0;
+        guideBackground.Checked = options.Background;
+        guideOutline.Checked = options.TextOutline;
+        SetGuideColor(Color.FromArgb(options.TextColor));
+        var keys = options.Hotkeys;
+        for (int i = 0; i < keys.Length; i++) SetGuideBinding(guideBindings[i], keys[i]);
+        UpdateGuideSettingsAvailability();
+    }
+
+    private void UpdateGuideSettingsAvailability()
+    {
+        bool automatic = guideDisplayMode.SelectedIndex == 1;
+        bool available = !recording && runner == null && !fileBusy && !guideStarting;
+        guidePages.Enabled = available && !automatic && guidePagingMode.SelectedIndex == 0;
+        guideHandSize.Enabled = available && automatic;
+        guideFontSize.Enabled = guideOpacity.Enabled = guideBackground.Enabled = guideOutline.Enabled = guideColor.Enabled = guideApply.Enabled = available;
+        guideApply.Text = guideOverlay == null ? "保存显示设置" : "更新浮窗";
+        for (int i = 0; i < guideBindings.Length; i++)
         {
-            try
-            {
-                result = current with { Pages = (int)pages.Value,
-                    FontSize = (int)size.Value, OpacityPercent = (int)opacity.Value, Background = background.Checked, TextColor = color,
-                    NextKey = (int)bindings[0].Tag!, PreviousKey = (int)bindings[1].Tag!, Page1Key = (int)bindings[2].Tag!, Page2Key = (int)bindings[3].Tag!,
-                    Page3Key = (int)bindings[4].Tag!, Page4Key = (int)bindings[5].Tag!, LockKey = (int)bindings[6].Tag! };
-                result.Validate(); dialog.DialogResult = DialogResult.OK;
-            }
-            catch (ArgumentException ex) { MessageBox.Show(dialog, ex.Message, "设置有误"); }
+            bool visible = i == 6 || (automatic ? i == 7 : i < 6);
+            guideBindingLabels[i].Visible = guideBindings[i].Visible = visible;
+            guideBindings[i].Enabled = available;
+        }
+    }
+
+    private GuideDisplayOptions ReadGuideSettings(GuideDisplayOptions current)
+    {
+        var options = current with
+        {
+            Pages = (int)guidePages.Value, HandSize = guideHandSize.SelectedIndex == 1 ? 5 : 3,
+            FontSize = (int)guideFontSize.Value, OpacityPercent = (int)guideOpacity.Value,
+            Background = guideBackground.Checked, TextOutline = guideOutline.Checked, TextColor = guideColor.BackColor.ToArgb(),
+            ManualPageBreaks = guidePagingMode.SelectedIndex == 1, AutoAdvance = guideDisplayMode.SelectedIndex == 1,
+            NextKey = (int)guideBindings[0].Tag!, PreviousKey = (int)guideBindings[1].Tag!,
+            Page1Key = (int)guideBindings[2].Tag!, Page2Key = (int)guideBindings[3].Tag!,
+            Page3Key = (int)guideBindings[4].Tag!, Page4Key = (int)guideBindings[5].Tag!, LockKey = (int)guideBindings[6].Tag!,
+            ResetKey = (int)guideBindings[7].Tag!
         };
-        buttons.Controls.Add(apply); buttons.Controls.Add(cancel);
-        dialog.Controls.Add(panel); dialog.Controls.Add(buttons);
-        dialog.CancelButton = cancel;
-        if (dialog.ShowDialog(this) != DialogResult.OK || result == null) return;
+        options.Validate();
+        return options;
+    }
+
+    private void ApplyGuideSettings()
+    {
+        if (recording || runner != null || fileBusy || guideStarting) throw new InvalidOperationException("请先结束当前操作。");
+        var current = guideOverlay?.SnapshotOptions() ?? document.GuideDisplay;
+        var options = ReadGuideSettings(current);
+        CheckActiveClickBindings(options);
         bool showing = guideOverlay != null;
+        if (showing && current.HandSize == options.HandSize && current.Hotkeys.SequenceEqual(options.Hotkeys))
+        {
+            guideOverlay!.UpdateDisplay(guideText.Text, options);
+            document.GuideDisplay = guideOverlay.SnapshotOptions();
+            status.Text = "已更新浮窗";
+            return;
+        }
         int previousPage = guideOverlay?.CurrentPage ?? 0;
+        var session = guideOverlay?.Session;
         StopGuide();
-        document.GuideDisplay = result;
+        document.GuideDisplay = options;
         if (showing)
         {
-            try { StartGuide(); guideOverlay!.GoToPage(previousPage); }
+            try { StartGuide(session); guideOverlay!.GoToPage(previousPage); }
             catch
             {
                 document.GuideDisplay = current;
-                try { StartGuide(); } catch { }
+                BindGuideSettings();
+                StartGuide(session);
+                guideOverlay!.GoToPage(previousPage);
                 throw;
             }
+            return;
         }
+        status.Text = "设置将在显示轴时生效";
     }
 }

@@ -27,7 +27,7 @@ internal sealed partial class MainForm
     }
     private void MarkBattleStart()
     {
-        Idle();ReadFields();
+        Idle();ReadAxisTiming();
         if(EventAt(grid.CurrentCell?.RowIndex ?? -1) is not AxisEvent row) throw new ArgumentException("请先选中跳过动画确认键按下的那一行。");
         long offset=AxisDocument.Parse(document.Total)-AxisDocument.Parse(row.Remaining)+document.BattleStartOffsetMs;
         if(offset<0) throw new ArgumentException("该行在本轮起点之前，无法标记。");

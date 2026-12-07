@@ -4,6 +4,7 @@ namespace BAAxis;
 
 internal sealed class Runner
 {
+    private const int FrameIntervalMs = 17; // One 60 Hz frame, rounded up for millisecond axes.
     private readonly object gate = new();
     private readonly Dictionary<string, AxisEvent> held = [];
     private readonly Stopwatch clock = new();
@@ -16,7 +17,6 @@ internal sealed class Runner
     private double liveBattleOffset;
     public Action<string>? Status;
     public Action? Finished;
-    private readonly List<string> timings = ["round,event,planned_ms,actual_ms,error_ms"];
     public Runner(AxisDocument document, int limit, Action<AxisEvent>? sendInput = null, Func<Rectangle, Bitmap>? captureScreen = null)
     {
         this.document = document; this.limit = limit;
@@ -141,8 +141,16 @@ internal sealed class Runner
     {
         var previousPriority=Thread.CurrentThread.Priority;
         bool timerPeriodSet=false;
+        StreamWriter? timingLog=null;
         try
         {
+            try
+            {
+                Directory.CreateDirectory("logs");
+                timingLog=new StreamWriter(Path.Combine("logs",DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+"-"+Guid.NewGuid().ToString("N")+".csv"),false,System.Text.Encoding.UTF8,65536);
+                timingLog.WriteLine("round,event,planned_ms,actual_ms,error_ms");
+            }
+            catch(Exception ex) {Status?.Invoke("日志创建失败："+ex.Message);}
             timerPeriodSet=Native.timeBeginPeriod(1)==0;
             Thread.CurrentThread.Priority=ThreadPriority.AboveNormal;
             var events=document.Compile();
@@ -158,16 +166,40 @@ internal sealed class Runner
                     Status?.Invoke($"执行第 {round}/{limit} 轮 · 前置重开及战斗轴");
                     int index=0;
                     double battleShift=0;
+                    (long Planned, double Sent)? lastButton = null;
+                    var lastByButton = new Dictionary<string, (long Planned, double Sent)>();
                     foreach(var item in events)
                     {
-                        double target=item.At+battleShift;
+                        double planned=item.At+battleShift;
+                        double target=planned;
+                        string? button = item.Event.Action is ActionKind.KeyDown or ActionKind.KeyUp or ActionKind.MouseDown or ActionKind.MouseUp
+                            ? AxisDocument.Identity(item.Event) : null;
+                        if (button != null)
+                        {
+                            // Keep recorded frame-sized gaps even when overdue inputs are catching up.
+                            if (lastButton is { } previous && item.At - previous.Planned >= FrameIntervalMs)
+                                target = Math.Max(target, previous.Sent + FrameIntervalMs);
+                            if (lastByButton.TryGetValue(button, out var same) && item.At - same.Planned >= FrameIntervalMs)
+                                target = Math.Max(target, same.Sent + FrameIntervalMs);
+                        }
                         double actual=SendAt(item.Event,target);
+                        if (button != null)
+                        {
+                            var sent = (item.At, actual);
+                            lastButton = sent;
+                            lastByButton[button] = sent;
+                        }
                         if(item.Event.IsBattleStart)
                         {
                             battleShift=actual-item.At;
                             lock(gate) liveBattleOffset=actual;
                         }
-                        timings.Add(FormattableString.Invariant($"{round},{index++},{target:F3},{actual:F3},{actual-target:F3}"));
+                        if(timingLog!=null)
+                        {
+                            try {timingLog.WriteLine(FormattableString.Invariant($"{round},{index},{planned:F3},{actual:F3},{actual-planned:F3}"));}
+                            catch(Exception ex) {Status?.Invoke("日志写入失败："+ex.Message);try {timingLog.Dispose();} catch { } timingLog=null;}
+                        }
+                        index++;
                     }
                     Status?.Invoke("操作执行完毕，等待收轴判定时间");
                     Wait(document.EndMode==EndCheckMode.AfterLastAction ? clock.Elapsed.TotalMilliseconds+document.EndWaitMs : checkAt+battleShift);
@@ -195,7 +227,7 @@ internal sealed class Runner
             lock(gate) { try { Release(); } catch(Exception ex) { Status?.Invoke("释放失败，请手动松开键鼠："+ex.Message); } }
             if(timerPeriodSet) Native.timeEndPeriod(1);
             Thread.CurrentThread.Priority=previousPriority;
-            try { Directory.CreateDirectory("logs"); File.WriteAllLines(Path.Combine("logs",DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")+".csv"),timings); }
+            try { timingLog?.Dispose(); }
             catch(Exception ex) { Status?.Invoke("日志保存失败："+ex.Message); }
             Finished?.Invoke();
         }
