@@ -74,8 +74,8 @@ internal sealed partial class MainForm
         }
         AddButton(files, "新建", NewAxis);
         AddButton(files, "打开", Open);
-        AddButton(files, "保存", Save, true);
-        AddButton(files, "另存", () => { filePath = null; Save(); });
+        AddButton(files, "保存", () => Save(), true);
+        AddButton(files, "另存", () => Save(saveAs: true));
         header.Controls.Add(files);
         macroNavigation.SetBounds(231, 16, 112, 42);
         guideNavigation.SetBounds(351, 16, 132, 42);
@@ -122,7 +122,13 @@ internal sealed partial class MainForm
         var editor = new SectionPanel { Dock = DockStyle.Fill, Padding = new Padding(1), Margin = new Padding(0, 0, 0, 12) };
         var caption = new SectionPanel { Dock = DockStyle.Top, Height = 52 };
         caption.Controls.Add(new Label { Text = "录制操作（只读）", AutoSize = true, Location = new Point(18, 15), BackColor = Color.Transparent, Font = new Font(Font, FontStyle.Bold) });
-        caption.Controls.Add(new Label { Text = "剩余时间 · 分:秒.毫秒", Dock = DockStyle.Right, Width = 220, TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent, ForeColor = Color.FromArgb(93, 118, 138) });
+        var tools = new FlowLayoutPanel { Dock = DockStyle.Right, AutoSize = true, WrapContents = false, Padding = new Padding(0,5,6,0) };
+        hideMoves.CheckedChanged += (_, _) => FilterRecordedEvents();
+        tools.Controls.Add(eventCount);
+        tools.Controls.Add(hideMoves);
+        AddButton(tools, "定位零点", LocateBattleStart);
+        AddButton(tools, "检查回放", CheckPlayback);
+        caption.Controls.Add(tools);
         StyleGrid();
         editor.Controls.Add(BuildAxisTabs()); editor.Controls.Add(caption);
         macroWorkspace.Controls.Add(editor, 1, 0);

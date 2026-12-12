@@ -57,12 +57,22 @@ internal sealed partial class MainForm
                 form.filePath=Path.Combine(directory,$"axis-{count}.json");
                 maxGap=0;heartbeat.Restart();timer.Start();
                 watch.Restart();Pump(form.SaveAsync());double save=watch.Elapsed.TotalMilliseconds;
+                long bytes = new FileInfo(form.filePath).Length;
                 watch.Restart();Pump(form.LoadAsync(form.filePath));double load=watch.Elapsed.TotalMilliseconds;
                 timer.Stop();
                 Require(form.document.Events.Count==count,"Save/load dropped events");
-                Require(form.document.Events[middle].X==middle%1920 && form.document.Events[^1].Y==(count-1)%1080,"Save/load changed event data");
+                for(int i=0;i<count;i++)
+                {
+                    var e = form.document.Events[i];
+                    Require(e.Action == ActionKind.Move && e.Remaining == events[i].Remaining && e.X==i%1920 && e.Y==i%1080 &&
+                        e.Code == "" && e.StudentId == 1 && !e.Extended && e.Delta == 0 && !e.IsBattleStart, "Save/load changed event data");
+                }
                 Require(maxGap<1000,$"File operation stalled UI heartbeat for {maxGap:F0}ms");
-                results.Add($"PASS {count:N0} events: bind {bind:F1}ms, 20 scrolls {scroll:F1}ms, save {save:F1}ms, load+validate {load:F1}ms, max UI heartbeat gap {maxGap:F1}ms, readonly view and full count preserved.");
+                results.Add($"PASS {count:N0} events: bind {bind:F1}ms, 20 scrolls {scroll:F1}ms, save {save:F1}ms ({bytes:N0} bytes), load+validate {load:F1}ms, max UI heartbeat gap {maxGap:F1}ms, readonly view and full count preserved.");
+                form.jumpTime.Text=form.document.Events[^1].Remaining;
+                watch.Restart();form.LocateByTime();
+                Require(form.grid.CurrentCell?.RowIndex==count-1 && !form.axisDirty, "Locate by remaining time changed the axis or selected a wrong row");
+                results.Add($"PASS {count:N0} events: locate last timestamp {watch.Elapsed.TotalMilliseconds:F1}ms.");
                 form.grid.CurrentCell=form.grid.Rows[1000].Cells[0];
                 watch.Restart();form.MarkBattleStart();double mark=watch.Elapsed.TotalMilliseconds;
                 Require(form.document.BattleStartOffsetMs==1000 && form.document.Events[1000].IsBattleStart,"Long-axis marker was not applied");
@@ -70,11 +80,21 @@ internal sealed partial class MainForm
                 Require(form.document.Events[0].Remaining=="10:00.000" && mark<1500 && clear<1500,
                     $"Long-axis origin edit at {count:N0} rows: mark {mark:F0}ms, clear {clear:F0}ms, first event {form.document.Events[0].Remaining}");
                 results.Add($"PASS {count:N0} events: mark battle origin {mark:F1}ms, clear origin {clear:F1}ms, original timestamp restored.");
+                form.hideMoves.Checked = true;
+                Require(form.grid.RowCount == 0, "Move-only filter should yield no rows");
+                form.hideMoves.Checked = false;
+                Require(form.grid.RowCount == count, "Resetting move filter lost rows");
+                File.Delete(form.filePath);
             }
-            results.Add("Synthetic data. No input was sent to the game. Fixtures: "+directory);
+            Directory.Delete(directory);
+            results.Add("PASS all fields on every synthetic event and filter reset. No input was sent to the game.");
+            var closing = Stopwatch.StartNew();
+            form.CloseAfterCheck();
+            Require(form.IsDisposed && closing.ElapsedMilliseconds < 2000, $"Closing the large grid took {closing.Elapsed.TotalMilliseconds:F1}ms");
+            results.Add($"PASS close after searching and filtering 600,000 events {closing.Elapsed.TotalMilliseconds:F1}ms.");
             File.WriteAllLines(Path.Combine(AppContext.BaseDirectory,"large-axis-result.txt"),results);
         }
-        finally {timer.Stop();form.Close();}
+        finally {timer.Stop();if (!form.IsDisposed) form.CloseAfterCheck();}
     }
 }
 

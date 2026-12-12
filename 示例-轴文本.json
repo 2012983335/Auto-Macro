@@ -1,0 +1,22 @@
+{
+  "Version": 4,
+  "Total": "03:00.000",
+  "End": "00:00.000",
+  "Events": [],
+  "ManualGuideText": "10c 摩托 礼露\r\n7c 水圣娅\r\n4.5c 莉音\r\n──── 转场 ────\r\n3.5c 我的主C 水局\r\n4c C我的主C 我的主C",
+  "StudentAliases": [
+    { "From": "我的主C", "To": "jk尼禄" }
+  ],
+  "GuideDisplay": {
+    "AutoAdvance": true,
+    "HandSize": 3,
+    "FontSize": 15,
+    "X": 24,
+    "Y": 160,
+    "Width": 420,
+    "Height": 310,
+    "Locked": false
+  },
+  "PositionNotes": "这个示例只演示轴文本与名字映射，不包含键鼠事件。",
+  "CardNotes": "切到轴文本显示，检查轴文本，再点显示轴。保持解锁，用下一步、上一步、重置预览进度。"
+}

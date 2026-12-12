@@ -4,14 +4,62 @@ internal static class GuideChecks
 {
     public static void Run()
     {
+        // Keep a host handle alive as in the full app when repeatedly opening and closing overlays.
+        using var host = new Form { ShowInTaskbar = false };
+        _ = host.Handle;
         static void Check(bool condition,[System.Runtime.CompilerServices.CallerLineNumber]int line=0)
         { if (!condition) throw new Exception($"Guide display acceptance failed at line {line}"); }
+        foreach (bool automatic in new[] { false, true })
+        {
+            var saved = new GuideDisplayOptions { AutoAdvance = automatic, X = 24, Y = 160, Width = 420, Height = 310, FontSize = 15, Locked = false };
+            for (int i = 0; i < 3; i++)
+            {
+                using var preview = new GuideOverlay("10c 摩托 礼露\n7c 水圣娅", saved);
+                preview.Show();
+                preview.ToggleLock();
+                preview.ToggleLock();
+                Check(preview.SnapshotOptions() == saved);
+                preview.Close();
+            }
+        }
         for (int pages = 1; pages <= 4; pages++)
         {
             var split = GuideOverlay.Paginate("10c A\n\n5c 礼奈*2\n4c B\n机甲爱", pages);
             Check(split.Length == pages && string.Join("\n", split) == "10c A\n\n5c 礼奈*2\n4c B\n机甲爱");
         }
         Check(GuideOverlay.Paginate("A", 4).SequenceEqual(new[] { "A", "", "", "" }));
+        VisionChecks.CheckBuiltInFrames();
+        bool conflict = false;
+        try { StudentNames.ResolveAliases([new("主 C","摩托"), new("主ｃ","星野")]); }
+        catch (ArgumentException ex) { conflict = ex.Message.Contains("第 2 行"); }
+        Check(conflict);
+        var annotatedLines = new AutoGuideSession("10c 摩托 礼露\n（等动画）\n7c 星野");
+        Check(annotatedLines.DisplayLines.SequenceEqual(new[] { "10c 摩托 礼露 （等动画）", "7c 星野" }));
+        try { _ = new AutoGuideSession("礼奈*2 星野\n\n---分页---\n礼奈*2"); Check(false); }
+        catch (ArgumentException ex) { Check(ex.Message.Contains("第 4 行")); }
+        var correction = new AutoGuideSession("礼奈*1 星野\n礼奈*2");
+        Check(!correction.Adjust(false));
+        correction.Confirm(50, 2);
+        correction.Confirm(100, 2);
+        Check(correction.Adjust(false) && correction.Row == 0 && correction.Part == 1);
+        Check(correction.Accepts(GuideCastKind.HinaShot, 2) && !correction.Accepts(GuideCastKind.HinaShot, 1));
+        Check(correction.Adjust(true) && correction.Row == 1 && correction.DisplayRow == 0);
+        Check(correction.Adjust(true) && correction.Row == 2 && correction.DisplayRow == 1);
+        Check(correction.Adjust(true) && correction.Adjust(true) && correction.Complete && !correction.Adjust(true));
+        Check(correction.Adjust(false) && correction.Part == 1 && !correction.Tick(3000));
+        correction.Reset();
+        Check(!correction.CanUndo && correction.Part == 0 && correction.Row == 0);
+        var correctionKeys = new GuideDisplayOptions { AutoAdvance = true, StepBackKey = (int)Keys.F10, StepForwardKey = (int)Keys.F11 };
+        correctionKeys.Validate();
+        try { (correctionKeys with { StepBackKey = (int)Keys.F9 }).Validate(); Check(false); }
+        catch (ArgumentException) { }
+        try { (correctionKeys with { StepForwardKey = (int)Keys.F10 }).Validate(); Check(false); }
+        catch (ArgumentException) { }
+        foreach(int invalid in new[] { -1, (int)Keys.LControlKey, (int)Keys.RMenu, 0x100000 | (int)Keys.A })
+        {
+            try { (correctionKeys with { StepForwardKey = invalid }).Validate(); Check(false); }
+            catch (ArgumentException) { }
+        }
         CheckCompactText(Check);
         using(var preview=new Bitmap(640,220))
         using(var graphics=Graphics.FromImage(preview))
@@ -204,6 +252,9 @@ internal static class GuideChecks
             defaultPosition.ToggleLock();
             Check(defaultPosition.Options.Locked && defaultPosition.HitTest(new Point(50,50))==-1);
             Check((((CreateParams)getStyle.GetValue(defaultPosition)!).ExStyle & 0x20)!=0);
+            var originalSize = defaultPosition.Size;
+            defaultPosition.AvoidRecognitionAreas();
+            Check(!defaultPosition.RecognitionOccluded && defaultPosition.Options.Locked && defaultPosition.Size == originalSize);
             defaultPosition.ToggleLock();
             Check(!defaultPosition.Options.Locked && defaultPosition.HitTest(new Point(50,50))==2);
             defaultPosition.Bounds=new Rectangle(350,150,200,160);

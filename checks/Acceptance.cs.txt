@@ -35,6 +35,10 @@ internal static class Acceptance
         Test("Recorder keyboard/mouse decoding and hotkey filtering", Recording);
         Test("F6-F9 hook dispatch, repeat suppression and injected-key exclusion", Hotkeys);
         Test("Two end modes and signed countdown after zero", EndModes);
+        Test("Signed timestamps preserve full minutes at and beyond one hour", LongTimes);
+        Test("Tied timestamps keep their original order in an unsorted recording", StableSort);
+        Test("A blocked sender cannot compress the next key-up below one frame", SlowSend);
+        Test("Losing the target window stops playback and releases held inputs", FocusLoss);
         Test("Delayed battle marker rebases subsequent inputs and post-action wait", DelayedMarker);
         Test("Replay recorded prefix each round; end check only opens and closes Esc menu", RecordedPrefix);
         Test("100-pass event order, overlap and scheduler timing", Timing);
@@ -107,6 +111,58 @@ internal static class Acceptance
         doc.EndMode=EndCheckMode.Remaining;
         bool rejected=false;try{doc.Compile();}catch(ArgumentException){rejected=true;}
         Require(rejected,"Remaining-time mode accepted actions after end");
+    }
+    private static void LongTimes()
+    {
+        foreach (long ms in new long[]{0,1,59999,60000,3599999,3600000,3600001,7496123,86400123})
+            foreach(int sign in new[]{1,-1}) Require(AxisDocument.Parse(AxisDocument.Format(sign*ms))==sign*ms,"Timestamp wrapped");
+        foreach (string text in new[]{"", "1:02.333", "00:60.000", "03:00.00", "3::00.000","12:00.1a0","+00:01.000","-00:01.0000"})
+        {
+            try { AxisDocument.Parse(text); throw new Exception("Accepted bad time "+text); }
+            catch(ArgumentException) { }
+        }
+        var doc = new AxisDocument { Total="60:00.000", EndMode=EndCheckMode.AfterLastAction,EndWaitMs=3601000,
+            Events=[new() {Action=ActionKind.Move, Remaining="-00:01.000"}] };
+        Require(doc.CheckAt(doc.Compile())==7202000,"Hour-long wait did not survive compilation");
+    }
+    private static void StableSort()
+    {
+        var doc = new AxisDocument { Total="00:01.000", Events=[Key(100,false,"16"),Key(0,true,"16"),
+            new() { Action=ActionKind.Move, Remaining="00:00.900" },Key(100,true,"16"),Key(200,false,"16")] };
+        Require(doc.Compile().Select(item=>item.Event).SequenceEqual(new[] {1,0,2,3,4}.Select(i=>doc.Events[i])), "Unstable reordering");
+    }
+    private static void SlowSend()
+    {
+        var doc = new AxisDocument { Total="00:01.000", EndMode=EndCheckMode.AfterLastAction,EndWaitMs=0,
+            Events=[Key(0,true,"16"),Key(34,false,"16")] };
+        var clock=new Stopwatch();
+        double hold=0;
+        var runner=new Runner(doc,1,e=>
+        {
+            if(e.Action==ActionKind.KeyDown) { Thread.Sleep(60); clock.Start(); }
+            else hold=clock.Elapsed.TotalMilliseconds;
+        });
+        Require(Start(runner).Join(2000) && hold >= 1000d/60, $"Only {hold:F2}ms between down delivery and up");
+        Require(runner.SentCount==2 && runner.LateCount==2 && runner.MaxDelay>=50, "Delay summary did not count blocked inputs");
+    }
+    private static void FocusLoss()
+    {
+        var doc = new AxisDocument { Total = "00:01.000", Events = [
+            Key(0,true,"16"), new(){Action=ActionKind.MouseDown,Code="Left",Remaining="00:01.000"},
+            Key(800,true,"17"),Key(820,false,"17"),Key(900,false,"16"),
+            new(){Action=ActionKind.MouseUp,Code="Left",Remaining="00:00.080"}] };
+        bool focused = true;
+        var output = new List<ActionKind>();
+        var runner = new Runner(doc, 1, e => { output.Add(e.Action); if(e.Action == ActionKind.MouseDown) focused = false; },
+            targetActive: () => focused);
+        string message = "";
+        runner.Status = text => message = text;
+        Require(Start(runner).Join(500), "Focus loss was ignored until the next scheduled input");
+        Require(output.SequenceEqual(new[]{ ActionKind.KeyDown,ActionKind.MouseDown,ActionKind.KeyUp,ActionKind.MouseUp }) &&
+            message.Contains("前台"), "Unexpected input after a focus change");
+        output.Clear();
+        runner = new Runner(doc, 1, e => output.Add(e.Action), targetActive: () => false);
+        Require(Start(runner).Join(500) && output.Count == 0, "Inactive window received the first input");
     }
     private static void DelayedMarker()
     {
@@ -241,6 +297,13 @@ internal static class Acceptance
         Require(events.Count==4 && events[^1].Code=="16","External injected keyboard input missing");
         Invoke("OnKeyboard",0x100,new Native.KeyboardHook { Vk=0x51,Scan=16,Flags=16,Extra=Native.Marker });
         Require(events.Count==4,"Own playback keyboard input recorded");
+        foreach (uint flags in new uint[] { 16, 16 | 128 })
+        {
+            Invoke("OnKeyboard",0x100,new Native.KeyboardHook { Vk=0xE7,Scan=65,Flags=flags });
+            Invoke("OnKeyboard",0x100,new Native.KeyboardHook { Vk=0x51,Scan=0,Flags=flags });
+            Invoke("OnKeyboard",0x100,new Native.KeyboardHook { Vk=0x51,Scan=256,Flags=flags });
+        }
+        Require(events.Count==4 && recorder.SkippedKeyboardInput,"Unicode packets or invalid scan codes entered a scan-code recording");
         Invoke("OnMouse",0x201,new Native.MouseHook { Point=new(123,456),Flags=1 });
         Invoke("OnMouse",0x202,new Native.MouseHook { Point=new(123,456),Flags=1 });
         Require(events.Count==6 && events[^2].Action==ActionKind.MouseDown && events[^1].Action==ActionKind.MouseUp && events[^1].X==123,"External injected clicks missing");
@@ -259,6 +322,14 @@ internal static class Acceptance
         }
         Invoke("OnMouse",0x20A,new Native.MouseHook { Data=unchecked((uint)(-120<<16)) });
         Require(events[^1].Action==ActionKind.Wheel && events[^1].Delta==-120,"Recorder wheel sign mismatch");
+        int before=events.Count;
+        var triggers=new List<Keys>();
+        recorder.PhysicalTrigger=(key,down)=>{triggers.Add(key);return true;};
+        Invoke("OnKeyboard",0x100,new Native.KeyboardHook { Vk=(uint)Keys.Z,Scan=44 });
+        Invoke("OnMouse",0x20B,new Native.MouseHook { Data=1u<<16 });
+        Invoke("OnKeyboard",0x100,new Native.KeyboardHook { Vk=(uint)Keys.D1,Scan=2,Extra=Native.ClickMarker,Flags=16 });
+        Invoke("OnMouse",0x201,new Native.MouseHook { Extra=Native.ClickMarker,Flags=1 });
+        Require(events.Count==before && triggers.SequenceEqual(new[]{Keys.Z, Keys.XButton1}),"Trigger or tagged click was recorded twice");
     }
     private static Thread Start(Runner runner) { var t = new Thread(runner.Run) { IsBackground = true }; t.Start(); return t; }
     private static void AhkReplay()

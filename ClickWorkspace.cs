@@ -8,8 +8,12 @@ internal sealed partial class MainForm
     private readonly AcademyButton clickNavigation = new() { Text = "连点与脚本" };
     private readonly Panel clickWorkspace = new() { Dock = DockStyle.Fill, Visible = false };
     private readonly ComboBox clickPlans = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 250 };
-    private readonly ListBox clickRules = new() { Dock = DockStyle.Fill };
-    private readonly TextBox clickSource = new() { Dock = DockStyle.Fill, Multiline = true, AcceptsTab = true, ScrollBars = ScrollBars.Both, WordWrap = false };
+    private readonly ListBox clickRules = new() { Dock = DockStyle.Fill, HorizontalScrollbar = true, IntegralHeight = false };
+    private readonly TextBox clickSource = new() { Dock = DockStyle.Fill, Multiline = true, MaxLength = 0, AcceptsTab = true, ScrollBars = ScrollBars.Both, WordWrap = false };
+    private readonly DataGridView clickPreview = new() { Dock = DockStyle.Fill, ReadOnly = true, AllowUserToAddRows = false,
+        AllowUserToDeleteRows = false, RowHeadersVisible = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+        SelectionMode = DataGridViewSelectionMode.FullRowSelect, BackgroundColor = Color.White, MultiSelect = false };
+    private readonly Label clickSummary = new() { Dock = DockStyle.Top, Height = 42, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
     private readonly Panel rulePane = new() { Dock = DockStyle.Fill };
     private readonly Panel scriptPane = new() { Dock = DockStyle.Fill };
     private readonly Button clickSwitch = new() { AutoSize = true };
@@ -21,6 +25,7 @@ internal sealed partial class MainForm
     private ClickEngine clickEngine = null!;
     private AhkSession? ahk;
     private bool clickTransition, bindingClicks, clickLibraryDirty;
+    private FileStamp? clickLibraryOnDisk;
     private List<ClickPlan> clickProfiles = [ClickPlan.GamePreset()];
     private int clickIndex;
     private string? ClickLibraryPath => preferencesPath == null ? null : Path.Combine(Path.GetDirectoryName(preferencesPath)!, "click-plans.json");
@@ -34,10 +39,14 @@ internal sealed partial class MainForm
         recorder.PhysicalTrigger = (key, down) =>
         {
             bool trigger = clickEngine.Trigger(key, down);
-            if (clickEngine.HasWork && clickWake == null)
+            if (clickEngine.NextDelay == 0)
             {
-                clickTimerResolution = Native.timeBeginPeriod(1) == 0;
-                clickWake = new System.Threading.Timer(_ => QueueClickTick(), null, 0, 1);
+                if (clickWake == null)
+                {
+                    clickTimerResolution = Native.timeBeginPeriod(1) == 0;
+                    clickWake = new System.Threading.Timer(_ => QueueClickTick());
+                }
+                clickWake.Change(0, Timeout.Infinite);
             }
             return trigger;
         };
@@ -49,20 +58,34 @@ internal sealed partial class MainForm
         {
             try
             {
-                var library = JsonSerializer.Deserialize<ClickLibrary>(File.ReadAllText(path));
-                if (library?.Plans is { Count: > 0 } plans)
+                using var file = File.OpenRead(path);
+                using var json = JsonDocument.Parse(file);
+                var root = json.RootElement;
+                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("Plans", out var plans) ||
+                    plans.ValueKind != JsonValueKind.Array || plans.GetArrayLength() == 0)
+                    throw new InvalidDataException("方案列表为空或格式不正确。");
+                int selected = root.TryGetProperty("Selected", out var index) && index.ValueKind == JsonValueKind.Number &&
+                    index.TryGetInt32(out int value) ? value : 0;
+                int i = 0, skipped = 0;
+                foreach (var item in plans.EnumerateArray())
                 {
-                    if (plans.Exists(plan => plan == null || string.IsNullOrWhiteSpace(plan.Name) ||
-                        (plan.Rules == null) == (plan.Script == null) ||
-                        plan.Rules?.Exists(rule => rule == null || rule.Process == null || rule.Steps == null ||
-                            !Enum.IsDefined(rule.Mode) || rule.Steps.Exists(step => step == null || step.Code == null)) == true))
-                        throw new InvalidDataException("方案库结构无效。");
-                    clickProfiles = plans;
-                    clickIndex = Math.Clamp(library.Selected, 0, clickProfiles.Count - 1);
+                    ClickPlan? plan = null;
+                    try { plan = item.Deserialize<ClickPlan>(); }
+                    catch (JsonException) { }
+                    if (plan == null || !ValidPlanStructure(plan)) skipped++;
+                    else
+                    {
+                        if (i == 0 && plan.Rules != null) clickProfiles[0] = plan;
+                        else clickProfiles.Add(plan);
+                        if (i == selected) clickIndex = clickProfiles.Count - 1;
+                    }
+                    i++;
                 }
+                if (skipped > 0) status.Text = $"已跳过 {skipped} 个损坏方案，保存时将备份原方案库。";
+                else clickLibraryOnDisk = GetFileStamp(path);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
-            { status.Text = "连点方案读取失败：" + ex.Message; }
+            { status.Text = "连点方案读取失败，保存时将备份原方案库。" + ex.Message; }
         }
         BindClickPlans();
     }
@@ -79,7 +102,9 @@ internal sealed partial class MainForm
                 try
                 {
                     clickEngine.Tick();
-                    if (!clickEngine.HasWork) StopClickWake();
+                    int delay = clickEngine.NextDelay;
+                    if (delay == Timeout.Infinite) StopClickWake();
+                    else clickWake.Change(delay, Timeout.Infinite);
                 }
                 catch (Exception ex)
                 {
@@ -120,6 +145,15 @@ internal sealed partial class MainForm
             else Guard(StartClicks);
         };
         Button(bar, "新建简单方案", () => AddClickPlan(new(NameClickPlan("新建连点方案"), [], null)));
+        Button(bar, "导入方案", () =>
+        {
+            EnsureClickEditable();
+            using var file = new OpenFileDialog { Filter = "简单连点方案 (*.clickplan)|*.clickplan" };
+            if (file.ShowDialog(this) != DialogResult.OK) return;
+            var plan = ReadSimplePlan(file.FileName);
+            AddClickPlan(plan with { Name = NameClickPlan(plan.Name) });
+            status.Text = "已导入简单方案，请检查触发键和动作后再开启。";
+        });
         Button(bar, "新建脚本", () => AddClickPlan(new(NameClickPlan("新建脚本"), null, "#Requires AutoHotkey v2.0\r\n")));
         Button(bar, "导入 .ahk", () =>
         {
@@ -157,31 +191,67 @@ internal sealed partial class MainForm
             ReplaceClickPlan(CurrentClickPlan with { Rules = rules });
         });
         Button(ruleBar, "复制方案", () => AddClickPlan(CurrentClickPlan with { Name = NameClickPlan(CurrentClickPlan.Name + " 副本") }));
+        Button(ruleBar, "导出方案", () =>
+        {
+            ValidateRules();
+            using var file = new SaveFileDialog { Filter = "简单连点方案 (*.clickplan)|*.clickplan", DefaultExt = "clickplan", FileName = CurrentClickPlan.Name + ".clickplan" };
+            if (file.ShowDialog(this) != DialogResult.OK) return;
+            ExportSimplePlan(file.FileName);
+            status.Text = "已导出简单连点方案";
+        });
         Button(ruleBar, "生成 v2 脚本", () =>
         {
             EnsureClickEditable();
             var rules = ValidateRules();
             AddClickPlan(new(NameClickPlan(CurrentClickPlan.Name + " 脚本"), null, ClickScript.Generate(rules)));
         });
-        rulePane.Controls.Add(clickRules);
+        var contents = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+        contents.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42));
+        contents.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58));
+        var ruleList = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0,0,8,0) };
+        ruleList.Controls.Add(clickRules);
+        ruleList.Controls.Add(new Label { Text = "触发规则", Dock = DockStyle.Top, Height = 42, TextAlign = ContentAlignment.MiddleLeft, Font = new Font(Font, FontStyle.Bold) });
+        contents.Controls.Add(ruleList, 0, 0);
+        var preview = new Panel { Dock = DockStyle.Fill };
+        foreach (var (name, title, weight) in new[] { ("Start", "开始 (ms)", 22), ("Action", "动作", 31), ("Time", "时长 (ms)", 22), ("Target", "位置", 25) })
+            clickPreview.Columns.Add(new DataGridViewTextBoxColumn { Name = name, HeaderText = title, FillWeight = weight, SortMode = DataGridViewColumnSortMode.NotSortable });
+        clickPreview.ColumnHeadersHeight = 32;
+        clickPreview.RowTemplate.Height = 32;
+        clickPreview.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(239,248,253);
+        preview.Controls.Add(clickPreview);
+        preview.Controls.Add(clickSummary);
+        contents.Controls.Add(preview, 1, 0);
+        clickRules.SelectedIndexChanged += (_, _) => ShowClickPreview();
+        clickRules.DoubleClick += (_, _) => Guard(() => EditClickRule(adding: false));
+        rulePane.Controls.Add(contents);
         rulePane.Controls.Add(ruleBar);
         var scriptBar = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true };
-        Button(scriptBar, "保存脚本", () => { EnsureClickEditable(); SaveClickScript(); });
+        Button(scriptBar, "保存脚本", () => { EnsureClickEditable(); SaveClickScript(); status.Text = "脚本已保存"; });
+        Button(scriptBar, "复制脚本", () =>
+        {
+            string name = NameClickPlan(CurrentClickPlan.Name + " 副本");
+            AddClickPlan(CurrentClickPlan with { Name = name, Script = clickSource.Text });
+        });
         Button(scriptBar, "导出 .ahk", () =>
         {
             using var file = new SaveFileDialog { Filter = "AutoHotkey v2 (*.ahk)|*.ahk", FileName = CurrentClickPlan.Name + ".ahk" };
-            if (file.ShowDialog(this) == DialogResult.OK) File.WriteAllText(file.FileName, clickSource.Text, new System.Text.UTF8Encoding(true));
+            if (file.ShowDialog(this) == DialogResult.OK) ExportClickScript(file.FileName, clickSource.Text);
         });
         var check = new Button { Text = "检查语法", AutoSize = true };
         check.Click += async (_, _) =>
         {
             if (clickTransition) return;
+            if (ClickEnabled || runner != null) { status.Text = "请先关闭脚本或结束回放。"; return; }
             clickTransition = true;
             RefreshClickControls();
             try
             {
                 string error = await AhkSession.ValidateAsync(CurrentClickPlan with { Script = clickSource.Text });
-                if (error.Length > 0) MessageBox.Show(this, error, "AutoHotkey 语法错误");
+                if (error.Length > 0)
+                {
+                    MessageBox.Show(this, error, "AutoHotkey 语法错误");
+                    SelectScriptError(error);
+                }
                 else status.Text = "AutoHotkey v2 语法检查通过";
             }
             catch (Exception ex) { status.Text = ex.Message; }
@@ -244,10 +314,22 @@ internal sealed partial class MainForm
     {
         clickLibraryDirty = true;
         if (ClickLibraryPath is not { } path) return;
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(new ClickLibrary(clickProfiles, clickIndex), AxisDocument.JsonOptions));
-        File.Move(path + ".tmp", path, overwrite: true);
+        clickLibraryOnDisk = WriteLocalSettings(path, new ClickLibrary(clickProfiles, clickIndex), clickLibraryOnDisk);
         clickLibraryDirty = false;
+    }
+
+    private static void ExportClickScript(string path, string script) => WriteAtomic(path, stream =>
+    {
+        using var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(true, true));
+        writer.Write(script);
+    });
+
+    private void SelectScriptError(string error)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(error, @"(?i)\bscript\.ahk\s*\((\d+)\)");
+        if (!int.TryParse(match.Groups[1].Value, out int line) || line < 1) return;
+        SelectSourceLine(clickSource, line);
+        status.Text = $"请检查脚本第 {line} 行";
     }
 
     private void SaveClickScript()
@@ -277,7 +359,9 @@ internal sealed partial class MainForm
             clickSource.Text = plan.Script ?? "";
             clickRules.Items.Clear();
             foreach (var rule in plan.Rules ?? [])
-                clickRules.Items.Add($"{(Keys)rule.Trigger}    {ClickRuleEditor.ModeNames[(int)rule.Mode]}    {rule.Period:0.###} ms    {rule.Steps.Count} 步    {(rule.Process.Length > 0 ? rule.Process : "全局")}");
+                clickRules.Items.Add($"{ShortcutName(rule.Trigger)}    {ClickRuleEditor.ModeNames[(int)rule.Mode]}    {rule.Period:0.###} ms    {rule.Steps.Count} 步    {(rule.Process.Length > 0 ? rule.Process : "全局")}");
+            if (clickRules.Items.Count > 0) clickRules.SelectedIndex = 0;
+            else ShowClickPreview();
         }
         finally { bindingClicks = false; }
         RefreshClickControls();
@@ -287,14 +371,66 @@ internal sealed partial class MainForm
     {
         clickSwitch.Enabled = !clickTransition && runner == null;
         clickSwitch.Text = ClickEnabled ? "关闭" : "开启";
-        clickState.Text = clickTransition ? "处理中…" : ClickEnabled ? "已开启" : "已关闭";
+        clickState.Text = clickTransition ? "处理中…" : clickEngine.NeedsRelease && !clickEngine.Enabled ?
+            "松开失败 · 按 F8 重试" : ClickEnabled ? "已开启 · F8 全部停止" : "已关闭";
         clickPlans.Enabled = !ClickEnabled && !clickTransition && runner == null;
         clickSource.ReadOnly = ClickEnabled || clickTransition || runner != null;
     }
 
-    private List<ClickRule> ValidateRules()
+    private void ShowClickPreview()
     {
-        var rules = CurrentClickPlan.Rules!;
+        clickPreview.Rows.Clear();
+        int index = clickRules.SelectedIndex;
+        if (index < 0 || CurrentClickPlan.Rules is not { } rules)
+        {
+            clickSummary.Text = "添加或选中规则后可预览一轮动作";
+            return;
+        }
+        var rule = rules[index];
+        int time = 0;
+        foreach (var step in rule.Steps)
+        {
+            string action = step.Action switch
+            {
+                ClickAction.Key => "按键 " + step.Code,
+                ClickAction.Mouse => "鼠标 " + step.Code,
+                _ => "等待"
+            };
+            string position = step.Action != ClickAction.Mouse ? "" : step.X.HasValue ? $"({step.X}, {step.Y})" : "当前指针";
+            clickPreview.Rows.Add(time, action, step.Duration, position);
+            time += step.Duration;
+        }
+        if (rule.Mode != ClickTrigger.Once && time < rule.Period)
+            clickPreview.Rows.Add(time, "周期间隔", rule.Period - time, "");
+        clickPreview.ClearSelection();
+        clickSummary.Text = $"单轮预览 · {time} ms 动作" + (rule.Mode == ClickTrigger.Once ? " · 仅执行一次" : $" · 每秒最多 {1000m/rule.Period:0.###} 次");
+    }
+
+    private static bool ValidPlanStructure(ClickPlan? plan) =>
+        plan != null && !string.IsNullOrWhiteSpace(plan.Name) && (plan.Rules == null) != (plan.Script == null) &&
+        (plan.Rules == null || plan.Rules.TrueForAll(rule => rule != null && rule.Process != null && Enum.IsDefined(rule.Mode) &&
+            rule.Period is >= 1 and <= 60000 && rule.Steps is { Count: >= 1 and <= 100 } &&
+            rule.Steps.TrueForAll(step => step != null && Enum.IsDefined(step.Action) && step.Code != null && step.Duration is >= 1 and <= 60000)));
+
+    private static ClickPlan ReadSimplePlan(string path)
+    {
+        using var file = File.OpenRead(path);
+        var plan = JsonSerializer.Deserialize<ClickPlan>(file);
+        if (plan?.Rules is not { Count: > 0 } || !ValidPlanStructure(plan))
+            throw new InvalidDataException("文件须为包含有效规则的简单连点方案，脚本请使用“导入 .ahk”。");
+        ValidateRules(plan.Rules);
+        return plan with { Directory = null };
+    }
+
+    private void ExportSimplePlan(string path)
+    {
+        ValidateRules();
+        WriteJson(path, CurrentClickPlan with { Directory = null });
+    }
+
+    private List<ClickRule> ValidateRules() => ValidateRules(CurrentClickPlan.Rules!);
+    private static List<ClickRule> ValidateRules(List<ClickRule> rules)
+    {
         if (rules.Count == 0) throw new ArgumentException("请添加至少一条连点规则。");
         var seen = new HashSet<int>();
         foreach (var rule in rules)
@@ -345,6 +481,7 @@ internal sealed partial class MainForm
     private void StartClicks()
     {
         EnsureClickEditable();
+        CheckPlaybackRelease();
         if (CurrentClickPlan.Rules != null)
         {
             var rules = ValidateRules();
@@ -379,7 +516,11 @@ internal sealed partial class MainForm
                 if (error.Length > 0)
                 {
                     status.Text = error;
-                    if (clickWorkspace.Visible) MessageBox.Show(this, error, "AutoHotkey 脚本错误");
+                    if (clickWorkspace.Visible)
+                    {
+                        MessageBox.Show(this, error, "AutoHotkey 脚本错误");
+                        SelectScriptError(error);
+                    }
                     return false;
                 }
             }

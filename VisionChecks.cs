@@ -4,16 +4,59 @@ namespace BAAxis;
 
 internal static class VisionChecks
 {
-    public static void Run(string directory)
+    public static string CheckBuiltInFrames()
+    {
+        var templates = GuideVision.LoadTemplates();
+        using var frame = new Bitmap(300, 150);
+        using var hand = new Bitmap(560, 120);
+        using var canvas = Graphics.FromImage(frame);
+        using var handCanvas = Graphics.FromImage(hand);
+        if (GuideVision.Classify(frame, templates) != GuideCastKind.Unknown || GuideVision.HasSelectionBanner(frame))
+            throw new Exception("Blank frame recognized as a cast");
+        int count = 0;
+        foreach (var (kind, name) in new[] { (GuideCastKind.Charge,"aris-charge"), (GuideCastKind.Fire,"aris-fire"),
+            (GuideCastKind.Copy,"rio-copy"), (GuideCastKind.HinaOpen,"hina-open"), (GuideCastKind.HinaShot,"hina-shot") })
+        {
+            using var stream = typeof(GuideVision).Assembly.GetManifestResourceStream($"BAAxis.GuideRecognition.{name}-header.png")!;
+            using var sample = new Bitmap(stream);
+            canvas.Clear(Color.Black);
+            canvas.DrawImageUnscaled(sample, 72, 42);
+            canvas.FillRectangle(Brushes.White,180,50,100,60);
+            var detected = GuideVision.Classify(frame, templates);
+            if (!GuideVision.HasSelectionBanner(frame) || detected != kind) throw new Exception($"Template mismatch: {name}");
+            foreach (int size in new[]{3,5})
+            {
+                var regions = GuideVision.HandCenters(size).Select(x => new Rectangle(x-1195, size==5?50:10,70,65)).ToArray();
+                foreach (int slot in Enumerable.Range(0,size))
+                {
+                    handCanvas.Clear(Color.CornflowerBlue);
+                    var cards = regions.Select(r => GuideVision.ReadCard(hand,r)).ToArray();
+                    var detector = new GuideCastDetector();
+                    detector.Select(slot,cards[slot],0);
+                    detector.Observe(cards,true,detected,1);
+                    detector.Release(2);
+                    handCanvas.FillRectangle(Brushes.Gray, regions[slot]);
+                    cards[slot] = GuideVision.ReadCard(hand,regions[slot]);
+                    if (detector.Observe(cards,false,GuideCastKind.Unknown,20) != null ||
+                        detector.Observe(cards,false,GuideCastKind.Unknown,37) is not GuideCast cast ||
+                        cast.Kind != kind || cast.Slot != slot || detector.Observe(cards,false,GuideCastKind.Unknown,54) != null)
+                        throw new Exception($"Synthetic cooldown failed for {name} on slot {slot + 1}/{size}");
+                    count++;
+                }
+            }
+        }
+        return $"PASS {count} synthetic framesets from 5 embedded templates across all 3/5 hand slots, blank-frame rejection and two-frame cooldown.";
+    }
+    private static int CheckFixtures(string directory, List<string> results)
     {
         using var json=JsonDocument.Parse(File.ReadAllText(Path.Combine(directory,"cases.json")));
         var templates=GuideVision.LoadTemplates();
-        var results=new List<string>();int failed=0;
+        int failed=0;
         foreach(var item in json.RootElement.EnumerateArray())
         {
             string name=item.GetProperty("name").GetString()!;
             int hand=item.GetProperty("hand").GetInt32(),slot=item.GetProperty("slot").GetInt32();
-            int[] centers=hand==5?[1197,1317,1437,1557,1677]:[1347,1497,1647];
+            int[] centers=GuideVision.HandCenters(hand);
             var rect=new Rectangle(centers[slot]-35,hand==5?925:885,70,65);
             var images=item.GetProperty("files").EnumerateArray().Select(x=>new Bitmap(Path.Combine(directory,x.GetString()!))).ToArray();
             try
@@ -53,6 +96,13 @@ internal static class VisionChecks
             }
             finally{foreach(var image in images) image.Dispose();}
         }
+        return failed;
+    }
+    public static void Run(string? directory)
+    {
+        var results = new List<string> { CheckBuiltInFrames() };
+        int fixtureFailures = directory == null ? 0 : CheckFixtures(directory, results);
+        int failed = 0;
         // A release attempt without observed selection never succeeds, even with gray cards.
         var empty=new GuideCastDetector();empty.Select(0,new(.5,.5),0);empty.Release(100);
         if(empty.Observe([new(0,.4)],false,GuideCastKind.Unknown,200)!=null) failed++;
@@ -91,8 +141,10 @@ internal static class VisionChecks
         if(!special.Accepts(GuideCastKind.Copy)) failed++;
         results.Add($"State checks: {(failed==0?"PASS":"FAIL")}; no selection, cancellation, reset, two-frame confirmation, single emission; no cost input.");
         results.Add(GuideStressChecks.Run());
-        File.WriteAllLines(Path.Combine(directory,"vision-check-results.txt"),results);
+        results.Add(GuideStressChecks.RepeatedPauses());
+        File.WriteAllLines(Path.Combine(directory ?? AppContext.BaseDirectory,"vision-check-results.txt"),results);
         foreach(string result in results) Console.WriteLine(result);
+        failed += fixtureFailures;
         if(failed>0) throw new Exception($"Vision checks failed: {failed}");
     }
 }

@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Collections.Concurrent;
 using System.Text.Json;
 
@@ -89,7 +87,7 @@ internal sealed class GuideVision : IDisposable
     private readonly GuideCastDetector detector=new();
     private readonly CancellationTokenSource cancellation=new();
     private nint gameWindow;
-    private bool finished;
+    private volatile bool finished, retrying;
     private readonly int handSize;
     private readonly Action<GuideCast> completed;
     private readonly Action<string> status;
@@ -101,29 +99,23 @@ internal sealed class GuideVision : IDisposable
     private readonly ConcurrentQueue<(long At,AxisEvent Input)> inputs=[];
     private readonly int[] centers;
     public volatile bool Enabled;
+    public bool Finished => finished;
+    public bool Retrying => retrying;
+    public bool Observing => Enabled && !retrying && Volatile.Read(ref gameWindow) != 0;
     public int Generation {get {lock(gate) return detector.Generation;}}
-    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window,out uint processId);
     public GuideVision(int handSize,Action<GuideCast> completed,Action<string> status)
     {
         this.handSize=handSize;this.completed=completed;this.status=status;
-        centers=handSize==5?[1197,1317,1437,1557,1677]:[1347,1497,1647];
+        centers=HandCenters(handSize);
         new Thread(Run){IsBackground=true,Name="Guide frame observer"}.Start();
     }
-    private static bool IsGameWindow(nint window)
-    {
-        GetWindowThreadProcessId(window,out uint id);
-        try {using var process=Process.GetProcessById((int)id);return process.ProcessName.Equals("BlueArchive",StringComparison.OrdinalIgnoreCase);}
-        catch(ArgumentException){return false;}
-        catch(InvalidOperationException){return false;}
-        catch(System.ComponentModel.Win32Exception){return false;}
-    }
+    internal static int[] HandCenters(int handSize) => handSize==5?[1197,1317,1437,1557,1677]:[1347,1497,1647];
     public void Reset() {lock(gate){detector.Reset();lastCards=null;readyCards=null;pressedNumbers.Clear();escapeHeld=false;inputVersion++;}}
     public void Input(AxisEvent input)
     {
         if(input.Action==ActionKind.Move) return;
         nint foreground = Volatile.Read(ref gameWindow);
-        if(!Enabled || foreground == 0 || foreground != GetForegroundWindow()) return;
+        if(!Enabled || foreground == 0 || foreground != Native.GetForegroundWindow()) return;
         lock(gate)
         {
             if(lastCards==null) return;
@@ -175,14 +167,22 @@ internal sealed class GuideVision : IDisposable
             catch(UnauthorizedAccessException){trace=null;}
             var templates=LoadTemplates();
             using var pauseSample=RestartDetection.CreateSample();
+            using var menu = new Bitmap(pauseSample.Width, pauseSample.Height);
+            using var frame = new Bitmap(300, 150);
+            using var hand = new Bitmap(560, 120);
+            using var menuCanvas = Graphics.FromImage(menu);
+            using var frameCanvas = Graphics.FromImage(frame);
+            using var handCanvas = Graphics.FromImage(hand);
+            var cards = new CardAppearance[handSize];
             nint lastForeground = 0;
             bool inGame = false;
             while(!cancellation.IsCancellationRequested)
             {
-                nint foreground = Enabled ? GetForegroundWindow() : 0;
+                nint foreground = Enabled ? Native.GetForegroundWindow() : 0;
                 if (foreground != lastForeground)
                 {
-                    inGame = foreground != 0 && IsGameWindow(foreground);
+                    inGame = Native.IsGameWindow(foreground);
+                    retrying = false;
                     Volatile.Write(ref gameWindow, inGame ? foreground : 0);
                     if (lastForeground != 0) Reset();
                     lastForeground = foreground;
@@ -193,22 +193,45 @@ internal sealed class GuideVision : IDisposable
                 long started=Environment.TickCount64;
                 int version;
                 lock(gate) version=inputVersion;
-                using var menu=Runner.Capture(RestartDetection.Region);
-                bool paused=Runner.Matches(pauseSample,menu);
-                using var frame=Runner.Capture(new Rectangle(0,0,300,150));
-                using var hand=Runner.Capture(new Rectangle(1160,875,560,120));
-                var cards=centers.Select(x=>ReadCard(hand,new Rectangle(x-1195,handSize==5?50:10,70,65))).ToArray();
-                bool selecting=HasSelectionBanner(frame);
+                bool paused;
+                try
+                {
+                    menuCanvas.CopyFromScreen(RestartDetection.Region.Location,Point.Empty,menu.Size);
+                    paused = Runner.Matches(pauseSample,menu);
+                    if (!paused)
+                    {
+                        frameCanvas.CopyFromScreen(Point.Empty,Point.Empty,frame.Size);
+                        handCanvas.CopyFromScreen(new Point(1160,875),Point.Empty,hand.Size);
+                    }
+                }
+                catch (System.ComponentModel.Win32Exception ex)
+                {
+                    if (!retrying)
+                    {
+                        retrying = true;
+                        Reset();
+                        status("暂时无法读取游戏画面，将自动重试。"+ex.Message);
+                    }
+                    cancellation.Token.WaitHandle.WaitOne(500);
+                    continue;
+                }
+                if (retrying) { retrying = false; status("画面识别已恢复"); }
+                if (!paused)
+                    for(int i=0;i<cards.Length;i++)
+                        cards[i]=ReadCard(hand,new Rectangle(centers[i]-1195,handSize==5?50:10,70,65));
+                bool selecting=!paused && HasSelectionBanner(frame);
                 var kind=selecting ? Classify(frame,templates) : GuideCastKind.Unknown;
                 GuideCast? cast;
                 lock(gate)
                 {
                     cast=null;
-                    if(version==inputVersion)
+                    if(version==inputVersion && Enabled && Native.GetForegroundWindow()==foreground)
                     {
                         if(!paused)
                         {
-                            lastCards=cards;readyCards??=(CardAppearance[])cards.Clone();
+                            lastCards ??= new CardAppearance[handSize];
+                            cards.CopyTo(lastCards, 0);
+                            readyCards??=(CardAppearance[])cards.Clone();
                             for(int i=0;i<cards.Length;i++) if(cards[i].Saturation>.18) readyCards[i]=cards[i];
                         }
                         cast=detector.Observe(cards,selecting,kind,Environment.TickCount64,paused);
@@ -247,51 +270,71 @@ internal sealed class GuideVision : IDisposable
     }
     internal static GuideCastKind Classify(Bitmap frame,(GuideCastKind Kind,bool[] Mask)[] templates)
     {
-        var matches=templates.Select(item=>(item.Kind,Error:HeaderDistance(frame,item.Mask))).OrderBy(item=>item.Error).ToArray();
-        return matches[0].Error<.035 && matches[1].Error-matches[0].Error>.03?matches[0].Kind:GuideCastKind.Unknown;
+        Span<bool> mask = stackalloc bool[HeaderWidth * HeaderHeight];
+        ReadHeader(frame, 72, 42, mask);
+        double best = 1, second = 1;
+        var kind = GuideCastKind.Unknown;
+        foreach (var template in templates)
+        {
+            double error = HeaderDistance(mask, template.Mask);
+            if (error < best) { second = best; best = error; kind = template.Kind; }
+            else if (error < second) second = error;
+        }
+        return best < .035 && second - best > .03 ? kind : GuideCastKind.Unknown;
     }
     internal static CardAppearance ReadCard(Bitmap frame,Rectangle rectangle)
     {
+        using var pixels = new PixelRegion(frame, rectangle);
         double saturation=0,brightness=0;int count=0;
-        for(int y=rectangle.Top;y<rectangle.Bottom;y+=3)
-            for(int x=rectangle.Left;x<rectangle.Right;x+=3)
+        for(int y=0;y<rectangle.Height;y+=3)
+            for(int x=0;x<rectangle.Width;x+=3)
             {
-                var color=frame.GetPixel(x,y);
+                var color=pixels[x,y];
                 saturation+=color.GetSaturation();brightness+=color.GetBrightness();count++;
             }
         return new(saturation/count,brightness/count);
     }
     internal static bool HasSelectionBanner(Bitmap frame)
     {
+        using var pixels = new PixelRegion(frame, new Rectangle(180, 50, 100, 60));
         int white=0,total=0;
-        for(int y=50;y<110;y+=6) for(int x=180;x<280;x+=6)
+        for(int y=0;y<60;y+=6) for(int x=0;x<100;x+=6)
         {
-            var color=frame.GetPixel(x,y);if(color.R>180 && color.G>180 && color.B>180) white++;total++;
+            var color=pixels[x,y];if(color.R>180 && color.G>180 && color.B>180) white++;total++;
         }
         return white>total*.5;
     }
-    internal static double HeaderDistance(Bitmap frame,Bitmap template)
-        => HeaderDistance(frame,HeaderMask(template));
+    private const int HeaderWidth = 74, HeaderHeight = 72;
+    internal static double HeaderDistance(Bitmap frame, Bitmap template)
+    {
+        Span<bool> mask = stackalloc bool[HeaderWidth * HeaderHeight];
+        ReadHeader(frame, 72, 42, mask);
+        return HeaderDistance(mask, HeaderMask(template));
+    }
     private static bool[] HeaderMask(Bitmap template)
     {
-        var mask=new List<bool>();
-        for(int y=12;y<84;y++) for(int x=8;x<82;x++)
-        {
-            var color=template.GetPixel(x,y);
-            mask.Add(color.R>190 && color.G>190 && color.B>190);
-        }
-        return mask.ToArray();
+        var mask = new bool[HeaderWidth * HeaderHeight];
+        ReadHeader(template, 0, 0, mask);
+        return mask;
     }
-    private static double HeaderDistance(Bitmap frame,bool[] template)
+    private static void ReadHeader(Bitmap image, int left, int top, Span<bool> mask)
     {
-        int different=0,total=0;
-        for(int y=12;y<84;y++) for(int x=8;x<82;x++)
+        var bounds = new Rectangle(left + 8, top + 12, HeaderWidth, HeaderHeight);
+        using var pixels = new PixelRegion(image, bounds);
+        int i = 0;
+        for (int y = 0; y < HeaderHeight; y++)
+        for (int x = 0; x < HeaderWidth; x++)
         {
-            var a=frame.GetPixel(x+72,y+42);
-            bool whiteA=a.R>190&&a.G>190&&a.B>190,whiteB=template[total];
-            if(whiteA!=whiteB) different++;total++;
+            var color = pixels[x,y];
+            mask[i++] = color.R > 190 && color.G > 190 && color.B > 190;
         }
-        return (double)different/total;
+    }
+    private static double HeaderDistance(ReadOnlySpan<bool> mask, bool[] template)
+    {
+        int different = 0;
+        for (int i = 0; i < mask.Length; i++)
+            if (mask[i] != template[i]) different++;
+        return (double)different / mask.Length;
     }
     public void Dispose()
     {

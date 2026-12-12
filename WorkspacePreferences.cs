@@ -15,6 +15,7 @@ internal sealed record WorkspacePreferences
     public string EndWait { get; init; } = "00:02.000";
     public int EndMode { get; init; }
     public int Count { get; init; } = 1;
+    public bool GameOnly { get; init; }
     public GuideDisplayOptions Guide { get; init; } = new() { Locked = false };
     public List<StudentAlias> Aliases { get; init; } = [];
 }
@@ -22,6 +23,7 @@ internal sealed record WorkspacePreferences
 internal sealed partial class MainForm
 {
     private readonly string? preferencesPath;
+    private FileStamp? preferencesOnDisk;
     private readonly AcademyButton macroNavigation = new() { Text = "自动宏" };
     private readonly AcademyButton guideNavigation = new() { Text = "轴文本显示" };
     private readonly TableLayoutPanel macroWorkspace = new() { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Color.Transparent };
@@ -36,20 +38,30 @@ internal sealed partial class MainForm
     private long statusUntil;
     private bool showMacroNotification;
 
-    private void NewAxis()
+    private async void NewAxis()
     {
-        Idle();
+        try
+        {
+            Idle();
+            if (await CanReplaceAxisAsync()) CreateBlankAxis();
+        }
+        catch (Exception ex) { status.Text = ex.Message; }
+    }
+    private void CreateBlankAxis()
+    {
         var guide = ReadGuideSettings(document.GuideDisplay);
         var aliases = ReadStudentAliases(requireComplete: false);
         string currentTotal = total.Text, currentEnd = end.Text, wait = endWait.Text;
         int mode = endMode.SelectedIndex;
         document = new AxisDocument { GuideDisplay = guide, StudentAliases = aliases };
         filePath = null;
+        axisOnDisk = null;
         Bind();
         total.Text = currentTotal;
         end.Text = currentEnd;
         endWait.Text = wait;
         endMode.SelectedIndex = mode;
+        MarkAxisSaved();
         status.Text = "已新建空白轴";
     }
 
@@ -81,22 +93,30 @@ internal sealed partial class MainForm
         SelectWorkspace(false);
         if (preferencesPath == null || !File.Exists(preferencesPath)) return;
         WorkspacePreferences? saved;
-        try { saved = JsonSerializer.Deserialize<WorkspacePreferences>(File.ReadAllText(preferencesPath)); }
+        try
+        {
+            using var file = File.OpenRead(preferencesPath);
+            saved = JsonSerializer.Deserialize<WorkspacePreferences>(file);
+            if (saved?.Guide != null && saved.Total != null && saved.End != null && saved.EndWait != null &&
+                saved.Aliases?.TrueForAll(a => a?.From != null && a.To != null) == true)
+                preferencesOnDisk = GetFileStamp(preferencesPath);
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return; }
         if (saved == null) return;
 
         if (saved.Guide != null)
         {
             try { saved.Guide.Validate(); document.GuideDisplay = saved.Guide; }
-            catch (ArgumentException) { }
+            catch (ArgumentException) { preferencesOnDisk = null; }
         }
-        document.StudentAliases = saved.Aliases ?? [];
+        document.StudentAliases = saved.Aliases?.FindAll(a => a != null && a.From != null && a.To != null) ?? [];
         Bind();
-        total.Text = saved.Total;
-        end.Text = saved.End;
-        endWait.Text = saved.EndWait;
+        total.Text = saved.Total ?? total.Text;
+        end.Text = saved.End ?? end.Text;
+        endWait.Text = saved.EndWait ?? endWait.Text;
         endMode.SelectedIndex = Math.Clamp(saved.EndMode, 0, 1);
         count.Value = Math.Clamp(saved.Count, (int)count.Minimum, (int)count.Maximum);
+        gameOnly.Checked = saved.GameOnly;
         recordingTabs.SelectedIndex = Math.Clamp(saved.RecordingTab, 0, recordingTabs.TabCount - 1);
         guideTabs.SelectedIndex = Math.Clamp(saved.GuideTab, 0, guideTabs.TabCount - 1);
         if (saved.WindowBounds.Width >= MinimumSize.Width && saved.WindowBounds.Height >= MinimumSize.Height &&
@@ -121,14 +141,11 @@ internal sealed partial class MainForm
             WindowBounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds,
             Maximized = WindowState == FormWindowState.Maximized,
             Total = total.Text, End = end.Text, EndWait = endWait.Text, EndMode = endMode.SelectedIndex, Count = (int)count.Value,
-            Guide = guide, Aliases = ReadStudentAliases(requireComplete: false)
+            GameOnly = gameOnly.Checked, Guide = guide, Aliases = ReadStudentAliases(requireComplete: false)
         };
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(preferencesPath)!);
-            string temporary = preferencesPath + ".tmp";
-            File.WriteAllText(temporary, JsonSerializer.Serialize(saved));
-            File.Move(temporary, preferencesPath, overwrite: true);
+            preferencesOnDisk = WriteLocalSettings(preferencesPath, saved, preferencesOnDisk);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }

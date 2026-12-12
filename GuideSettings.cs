@@ -9,15 +9,15 @@ internal sealed partial class MainForm
     private readonly CheckBox guideBackground = new() { Text = "文字背景", AutoSize = true };
     private readonly CheckBox guideOutline = new() { Text = "黑色描边", AutoSize = true };
     private readonly Button guideColor = new() { Text = "选择颜色" };
-    private readonly TextBox[] guideBindings = Enumerable.Range(0, 8).Select(_ => new TextBox { ReadOnly = true }).ToArray();
-    private readonly Label[] guideBindingLabels = new[] { "下一页", "上一页", "第 1 页", "第 2 页", "第 3 页", "第 4 页", "锁定 / 解锁", "重置轴进度" }
+    private readonly TextBox[] guideBindings = Enumerable.Range(0, 10).Select(_ => new TextBox { ReadOnly = true }).ToArray();
+    private readonly Label[] guideBindingLabels = new[] { "下一页", "上一页", "第 1 页", "第 2 页", "第 3 页", "第 4 页", "锁定 / 解锁", "重置轴进度", "退回上一步", "前进下一步" }
         .Select(text => new Label { Text = text, AutoSize = true }).ToArray();
     private readonly Button guideApply = new() { Text = "保存显示设置", AutoSize = true };
 
     private Control BuildGuideSettings()
     {
         var host = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
-        var panel = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2 };
+        var panel = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 2 };
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 43));
         panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 57));
         void Row(Control label, Control input)
@@ -25,7 +25,7 @@ internal sealed partial class MainForm
             int row = panel.RowCount++;
             panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             label.Anchor = AnchorStyles.Left;
-            input.Dock = DockStyle.Fill;
+            input.Anchor = AnchorStyles.Left | AnchorStyles.Right;
             panel.Controls.Add(label, 0, row);
             panel.Controls.Add(input, 1, row);
         }
@@ -59,6 +59,9 @@ internal sealed partial class MainForm
         lookup.Click += (_, _) => ShowStudentNames();
         guideApply.Click += (_, _) => Guard(ApplyGuideSettings);
         Row(lookup, guideApply);
+        var tip = new Label { Text = "按新组合键设置，按退格或 Delete 清除。", AutoSize = true, ForeColor = Color.FromArgb(75, 102, 124) };
+        panel.Controls.Add(tip, 0, panel.RowCount++);
+        panel.SetColumnSpan(tip, 2);
         host.Controls.Add(panel);
         return host;
     }
@@ -66,7 +69,16 @@ internal sealed partial class MainForm
     private static void SetGuideBinding(TextBox input, int value)
     {
         input.Tag = value;
-        input.Text = value == 0 ? "未绑定" : ((Keys)value).ToString();
+        input.Text = value == 0 ? "未绑定" : ShortcutName(value);
+    }
+
+    internal static string ShortcutName(int value)
+    {
+        var keys = (Keys)value;
+        var key = keys & Keys.KeyCode;
+        string name = key is >= Keys.D0 and <= Keys.D9 ? ((int)(key - Keys.D0)).ToString() : key.ToString();
+        return (keys.HasFlag(Keys.Control) ? "Ctrl+" : "") + (keys.HasFlag(Keys.Alt) ? "Alt+" : "") +
+            (keys.HasFlag(Keys.Shift) ? "Shift+" : "") + name;
     }
 
     private void SetGuideColor(Color color)
@@ -93,6 +105,9 @@ internal sealed partial class MainForm
     private void UpdateGuideSettingsAvailability()
     {
         bool automatic = guideDisplayMode.SelectedIndex == 1;
+        guideCorrectionBar.Visible = automatic;
+        guideProgress.Visible = automatic;
+        UpdateGuideProgress();
         bool available = !recording && runner == null && !fileBusy && !guideStarting;
         guidePages.Enabled = available && !automatic && guidePagingMode.SelectedIndex == 0;
         guideHandSize.Enabled = available && automatic;
@@ -100,7 +115,7 @@ internal sealed partial class MainForm
         guideApply.Text = guideOverlay == null ? "保存显示设置" : "更新浮窗";
         for (int i = 0; i < guideBindings.Length; i++)
         {
-            bool visible = i == 6 || (automatic ? i == 7 : i < 6);
+            bool visible = i == 6 || (automatic ? i >= 7 : i < 6);
             guideBindingLabels[i].Visible = guideBindings[i].Visible = visible;
             guideBindings[i].Enabled = available;
         }
@@ -117,7 +132,7 @@ internal sealed partial class MainForm
             NextKey = (int)guideBindings[0].Tag!, PreviousKey = (int)guideBindings[1].Tag!,
             Page1Key = (int)guideBindings[2].Tag!, Page2Key = (int)guideBindings[3].Tag!,
             Page3Key = (int)guideBindings[4].Tag!, Page4Key = (int)guideBindings[5].Tag!, LockKey = (int)guideBindings[6].Tag!,
-            ResetKey = (int)guideBindings[7].Tag!
+            ResetKey = (int)guideBindings[7].Tag!, StepBackKey = (int)guideBindings[8].Tag!, StepForwardKey = (int)guideBindings[9].Tag!
         };
         options.Validate();
         return options;

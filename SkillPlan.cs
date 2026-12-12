@@ -14,7 +14,7 @@ public sealed partial class AxisDocument
     public int StudentCount { get; set; } = 6;
     public List<string> Students { get; set; } = Enumerable.Repeat("", 10).ToList();
     public string OpeningOrder { get; set; } = "1,2,3,4,5";
-    public List<SkillAction> Skills { get; set; } = [];
+    public List<SkillAction> Skills { get; set { field = value; HasAxisData = true; } } = [];
 
     public List<(SkillAction Skill, int Slot)> CompileSkills()
     {

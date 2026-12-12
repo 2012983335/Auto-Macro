@@ -10,8 +10,31 @@ internal sealed class GuideOverlay : Form
     public int CurrentPage { get; private set; }
     public string[] Pages { get; private set; }
     public AutoGuideSession? Session { get; }
-    public bool RecognitionOccluded => Bounds.IntersectsWith(new Rectangle(72,42,210,100)) ||
-        Bounds.IntersectsWith(new Rectangle(1160,875,560,120)) || Bounds.IntersectsWith(RestartDetection.Region);
+    private static readonly Rectangle[] recognitionAreas = [new(72,42,210,100), new(1160,875,560,120), RestartDetection.Region];
+    public bool RecognitionOccluded => OverlapsRecognition(Bounds);
+    private static bool OverlapsRecognition(Rectangle bounds)
+    {
+        foreach (var area in recognitionAreas) if (bounds.IntersectsWith(area)) return true;
+        return false;
+    }
+    public void AvoidRecognitionAreas()
+    {
+        var work = Screen.PrimaryScreen!.WorkingArea;
+        var xs = new List<int> { Left, work.Left, work.Right - Width };
+        var ys = new List<int> { Top, work.Top, work.Bottom - Height };
+        foreach (var area in recognitionAreas)
+        {
+            xs.Add(area.Right + 4); xs.Add(area.Left - Width - 4);
+            ys.Add(area.Bottom + 4); ys.Add(area.Top - Height - 4);
+        }
+        var candidates = from x in xs from y in ys
+                         let box = new Rectangle(x, y, Width, Height)
+                         where work.Contains(box) && !OverlapsRecognition(box)
+                         orderby Math.Abs(x - Left) + Math.Abs(y - Top)
+                         select box.Location;
+        foreach (var point in candidates) { Location = point; return; }
+        throw new InvalidOperationException("当前浮窗过大，请解锁后缩小窗口或减小字号，再试一次。");
+    }
     private Font textFont = null!;
     private Font[] guideFonts = [];
     private int[,] rowHeights = new int[0, 0];
@@ -28,6 +51,7 @@ internal sealed class GuideOverlay : Form
         if(options.AutoAdvance) Session=session??new AutoGuideSession(text,aliases);
         Pages = options.AutoAdvance ? [text] : options.ManualPageBreaks ? SplitManualPages(text) : Paginate(text, options.Pages);
         Options = options;
+        FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
@@ -150,7 +174,6 @@ internal sealed class GuideOverlay : Form
     }
     private void ApplyAppearance()
     {
-        FormBorderStyle = FormBorderStyle.None;
         BackColor = Options.Background || !Options.Locked ? Color.FromArgb(28, 48, 65) : ClearColor;
         TransparencyKey = Options.Background || !Options.Locked ? Color.Empty : ClearColor;
         Opacity = Options.Locked ? Options.OpacityPercent / 100.0 : 1;
@@ -367,12 +390,18 @@ internal sealed class GuideOverlay : Form
 
 internal sealed partial class MainForm
 {
-    private readonly TextBox guideText = new() { Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true, Dock = DockStyle.Fill };
+    private readonly TextBox guideText = new() { Multiline = true, MaxLength = 0, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true, Dock = DockStyle.Fill };
     private GuideOverlay? guideOverlay;
     private GuideVision? guideVision;
     private bool guideStarting;
     private bool guideStartCancelled;
     private readonly Button showGuideButton = new() { Text = "显示轴", AutoSize = true };
+    private readonly FlowLayoutPanel guideCorrectionBar = new() { Dock = DockStyle.Bottom, AutoSize = true };
+    private readonly Label guideProgress = new() { Dock = DockStyle.Bottom, Height = 28, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+    private readonly Button guideBack = new() { Text = "上一步", AutoSize = true };
+    private readonly Button guideForward = new() { Text = "下一步", AutoSize = true };
+    private readonly Button guideReset = new() { Text = "重置", AutoSize = true };
+    private readonly Button guideAvoid = new() { Text = "避让识别区", AutoSize = true };
     private readonly ComboBox guidePagingMode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 116 };
     private readonly ComboBox guideDisplayMode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 116 };
     private bool bindingGuideMode;
@@ -411,41 +440,94 @@ internal sealed partial class MainForm
         check.Click += async (_, _) =>
         {
             check.Enabled = false;
-            try
-            {
-                string script = guideText.Text;
-                var aliases = ReadStudentAliases();
-                status.Text = "正在检查轴文本…";
-                var parsed = await Task.Run(() => new AutoGuideSession(script, aliases));
-                if (!IsDisposed) status.Text = $"已识别 {parsed.Steps.Length} 步操作";
-            }
-            catch (Exception ex) { if (!IsDisposed) status.Text = ex.Message; }
+            try { await CheckGuideTextAsync(); }
             finally { if (!IsDisposed) check.Enabled = true; }
         };
         bar.Controls.Add(check);
         Button("关闭显示", StopGuide);
         Button("锁定 / 解锁", () => guideOverlay?.ToggleLock());
-        page.Controls.Add(guideText); page.Controls.Add(bar); page.Controls.Add(pagination);
+        guideBack.Click += (_, _) => Guard(() => AdjustGuide(false));
+        guideForward.Click += (_, _) => Guard(() => AdjustGuide(true));
+        guideReset.Click += (_, _) => Guard(ResetGuideProgress);
+        guideAvoid.Click += (_, _) => Guard(() => { guideOverlay?.AvoidRecognitionAreas(); UpdateGuideProgress(); });
+        guideCorrectionBar.Controls.AddRange([guideBack, guideForward, guideReset, guideAvoid]);
+        page.Controls.Add(guideText); page.Controls.Add(guideProgress); page.Controls.Add(guideCorrectionBar);
+        page.Controls.Add(bar); page.Controls.Add(pagination);
         return page;
+    }
+    private async Task CheckGuideTextAsync()
+    {
+        string script = guideText.Text;
+        try
+        {
+            var aliases = ReadStudentAliases();
+            status.Text = "正在检查轴文本…";
+            var parsed = await Task.Run(() => new AutoGuideSession(script, aliases));
+            if (!IsDisposed && guideText.Text == script)
+                status.Text = $"已识别 {parsed.DisplayLines.Length} 行、{parsed.Steps.Length} 步操作";
+        }
+        catch (Exception ex) { if (!IsDisposed && guideText.Text == script) ShowGuideError(ex); }
+    }
+    private void ShowGuideError(Exception error)
+    {
+        status.Text = error.Message;
+        if (error is GuideLineException invalid && !guideText.ReadOnly) SelectSourceLine(guideText, invalid.Line);
+    }
+    private static void SelectSourceLine(TextBox editor, int line)
+    {
+        string text = editor.Text;
+        int start = 0;
+        // Wrapped screen lines do not change the source line number.
+        for (int i = 1; i < line; i++)
+        {
+            int separator = text.IndexOfAny(['\r', '\n'], start);
+            if (separator < 0) return;
+            start = separator + 1;
+            if (text[separator] == '\r' && start < text.Length && text[start] == '\n') start++;
+        }
+        int end = text.IndexOfAny(['\r', '\n'], start);
+        editor.Focus();
+        editor.Select(start, (end < 0 ? text.Length : end) - start);
+        editor.ScrollToCaret();
+    }
+    private void InsertStudentName(string name)
+    {
+        Idle();
+        string text = guideText.Text;
+        int start = guideText.SelectionStart, end = start + guideText.SelectionLength;
+        string prefix = start > 0 && !char.IsWhiteSpace(text[start - 1]) ? " " : "";
+        string suffix = end < text.Length && !char.IsWhiteSpace(text[end]) && text[end] is not ('*' or '（' or '(') ? " " : "";
+        guideTabs.SelectedIndex = 0;
+        guideText.SelectedText = prefix + name + suffix;
+        guideText.Focus();
     }
     private void ShowStudentNames()
     {
         using var dialog=new Form {Text="学生全名与别名",StartPosition=FormStartPosition.CenterParent,Size=new Size(800,600),Font=Font};
         var search=new TextBox {Dock=DockStyle.Top,PlaceholderText="搜索学生全名、别名或服装"};
         var list=new DataGridView {Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,AllowUserToDeleteRows=false,
-            AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill,RowHeadersVisible=false};
+            AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill,RowHeadersVisible=false,MultiSelect=false,SelectionMode=DataGridViewSelectionMode.FullRowSelect};
         list.Columns.Add("Name","标准名字");list.Columns.Add("Aliases","可识别的名字与别名");
         list.Columns[0].FillWeight=25;list.Columns[1].FillWeight=75;
+        var insert = new Button {Text="插入选中学生到轴文本", Dock=DockStyle.Bottom, Height=36};
+        var names = StudentNames.Students.Select(s => (s.Name, Aliases: string.Join("、",s.Aliases),
+            Keys: s.Aliases.Prepend(s.Name).Select(StudentNames.Normalize).ToArray())).ToArray();
         void RefreshList()
         {
             string query=StudentNames.Normalize(search.Text);
             list.Rows.Clear();
-            foreach(var student in StudentNames.Students)
-                if(query.Length==0 || StudentNames.Normalize(student.Name).Contains(query) || student.Aliases.Any(alias=>StudentNames.Normalize(alias).Contains(query)))
-                    list.Rows.Add(student.Name,string.Join("、",student.Aliases));
+            foreach(var student in names)
+                if(query.Length==0 || student.Keys.Any(key=>key.Contains(query)))
+                    list.Rows.Add(student.Name,student.Aliases);
+            insert.Enabled = !guideText.ReadOnly && list.Rows.Count != 0;
         }
         search.TextChanged+=(_,_)=>RefreshList();
-        dialog.Controls.Add(list);dialog.Controls.Add(search);RefreshList();dialog.ShowDialog(this);
+        insert.Click+=(_,_)=> { if (list.CurrentRow != null) dialog.DialogResult = DialogResult.OK; };
+        list.CellDoubleClick+=(_,e)=> { if(e.RowIndex>=0) insert.PerformClick(); };
+        dialog.AcceptButton = insert;
+        dialog.Controls.Add(list);dialog.Controls.Add(search);dialog.Controls.Add(insert);RefreshList();
+        if (dialog.ShowDialog(this) == DialogResult.OK && list.CurrentRow?.Cells[0].Value is string name)
+            Guard(() => InsertStudentName(name));
     }
     private void InsertGuidePageBreak()
     {
@@ -470,30 +552,32 @@ internal sealed partial class MainForm
     private void ChangeGuideMode()
     {
         if(bindingGuideMode) return;
-        if(recording || runner!=null || fileBusy)
-        {
-            bindingGuideMode=true;
-            try {guideDisplayMode.SelectedIndex=document.GuideDisplay.AutoAdvance?1:0;}
-            finally {bindingGuideMode=false;}
-            throw new InvalidOperationException("请先结束录制、回放或文件读写，再切换显示模式。");
-        }
-        if (clickEngine.Enabled)
-        {
-            try { CheckActiveClickBindings(ReadGuideSettings(document.GuideDisplay)); }
-            catch
-            {
-                bindingGuideMode = true;
-                try { guideDisplayMode.SelectedIndex = document.GuideDisplay.AutoAdvance ? 1 : 0; }
-                finally { bindingGuideMode = false; }
-                throw;
-            }
-        }
         bool showing=guideOverlay!=null;
+        AutoGuideSession? next = null;
+        try
+        {
+            if(recording || runner!=null || fileBusy || guideStarting)
+                throw new InvalidOperationException("请先结束录制、回放或文件读写，再切换显示模式。");
+            if (showing || clickEngine.Enabled) CheckActiveClickBindings(ReadGuideSettings(document.GuideDisplay));
+            if (showing && guideDisplayMode.SelectedIndex==1)
+            {
+                CheckScreen();
+                next = new AutoGuideSession(guideText.Text, ReadStudentAliases());
+            }
+            else if (showing && guidePagingMode.SelectedIndex==1) GuideOverlay.SplitManualPages(guideText.Text);
+        }
+        catch
+        {
+            bindingGuideMode = true;
+            try { guideDisplayMode.SelectedIndex = document.GuideDisplay.AutoAdvance ? 1 : 0; }
+            finally { bindingGuideMode = false; }
+            throw;
+        }
         StopGuide();
         document.GuideDisplay=document.GuideDisplay with {AutoAdvance=guideDisplayMode.SelectedIndex==1};
         guidePagingMode.Enabled=guideDisplayMode.SelectedIndex==0;
         UpdateGuideSettingsAvailability();
-        if(showing) StartGuide();
+        if(showing) StartGuide(next);
     }
     private string RegisterGuideKeys(GuideDisplayOptions options)
     {
@@ -531,16 +615,39 @@ internal sealed partial class MainForm
         else if (message.Msg == 0x0214) BeginInteractiveResize(); // WM_SIZING
         else if (message.Msg == 0x0232) sizingLoop = false; // WM_EXITSIZEMOVE
         int action = (int)message.WParam - 0x5100;
-        if (message.Msg == 0x0312 && guideOverlay != null && action is >= 0 and <= 7 && guideOverlay.Options.UsesHotkey(action))
+        if (message.Msg == 0x0312 && guideOverlay != null && action is >= 0 and <= 9 && guideOverlay.Options.UsesHotkey(action))
         {
             if (action == 0) guideOverlay.GoToPage((guideOverlay.CurrentPage + 1) % guideOverlay.Pages.Length);
             else if (action == 1) guideOverlay.GoToPage((guideOverlay.CurrentPage + guideOverlay.Pages.Length - 1) % guideOverlay.Pages.Length);
             else if (action is >= 2 and <= 5) guideOverlay.GoToPage(action - 2);
             else if (action == 6) Guard(() => guideOverlay.ToggleLock());
             else if (action == 7) Guard(ResetGuideProgress);
+            else Guard(() => AdjustGuide(action == 9));
             return;
         }
         base.WndProc(ref message);
+    }
+    private void UpdateGuideProgress()
+    {
+        var session = guideOverlay?.Session;
+        guideBack.Enabled = session?.CanUndo == true;
+        guideForward.Enabled = session?.Complete == false;
+        guideReset.Enabled = session?.CanUndo == true;
+        guideAvoid.Enabled = session != null && guideOverlay!.RecognitionOccluded;
+        if (session == null) { guideProgress.Text = "显示轴后可逐步纠正识别进度。"; return; }
+        if (session.Complete) { guideProgress.Text = $"本轴完成，共 {session.Steps.Length} 步"; return; }
+        string mode = guideVision?.Finished == true ? "识别已停止，请重开浮窗" :
+            guideAvoid.Enabled ? "遮挡识别区" : !guideOverlay!.Options.Locked ? "请锁定浮窗" : guideVision?.Retrying == true ? "正在重试读取画面" :
+            guideVision?.Observing == true ? "识别中" : "等待游戏前台";
+        string part = session.Required > 1 ? $" · 第 {session.Part + 1}/{session.Required} 次" : "";
+        guideProgress.Text = $"{mode} · 第 {session.Steps[session.Row].SourceLine} 行 · {session.Row + 1}/{session.Steps.Length} 步{part}";
+    }
+    private void AdjustGuide(bool forward)
+    {
+        if (guideOverlay?.Session?.Adjust(forward) != true) return;
+        guideVision?.Reset();
+        guideOverlay.Invalidate();
+        UpdateGuideProgress();
     }
     private void ResetGuideProgress()
     {
@@ -548,6 +655,7 @@ internal sealed partial class MainForm
         guideVision?.Reset();
         session.Reset();
         guideOverlay.Invalidate();
+        UpdateGuideProgress();
     }
     private void StartGuide() => StartGuide(null);
     private async Task ShowGuideAsync()
@@ -558,6 +666,7 @@ internal sealed partial class MainForm
             status.Text = "浮窗已显示";
             return;
         }
+        guideStartCancelled = false;
         try
         {
             Idle();
@@ -568,7 +677,6 @@ internal sealed partial class MainForm
             string script = guideText.Text;
             var aliases = ReadStudentAliases();
             guideStarting = true;
-            guideStartCancelled = false;
             SetEditorsReadOnly(true);
             showGuideButton.Enabled = false;
             showGuideButton.Text = "正在显示…";
@@ -587,11 +695,11 @@ internal sealed partial class MainForm
             }
             if (!IsDisposed && !Disposing && !guideStartCancelled) StartGuide(session);
         }
-        catch (Exception ex) { if (!IsDisposed) status.Text = ex.Message; }
+        catch (Exception ex) { if (!IsDisposed && !guideStartCancelled) ShowGuideError(ex); }
     }
     private void StartGuide(AutoGuideSession? session)
     {
-        Idle(); ReadGuideAxisFields();
+        Idle(); ReadGuideAxisFields(requireCompleteAliases: document.GuideDisplay.AutoAdvance);
         CheckActiveClickBindings(document.GuideDisplay);
         var window = new GuideOverlay(guideText.Text, document.GuideDisplay,session,document.StudentAliases);
         string keyNotice;
@@ -608,12 +716,13 @@ internal sealed partial class MainForm
                 if(IsDisposed || !IsHandleCreated) return;
                 BeginInvoke(()=>
                 {
-                    if(guideVision==null || guideVision.Generation!=cast.Generation || guideOverlay!=window || window.Session.Complete) return;
+                    if(guideVision?.Enabled != true || guideVision.Generation!=cast.Generation || guideOverlay!=window || window.Session.Complete) return;
                     Guard(()=>
                     {
                         if(!window.Session.Accepts(cast.Kind,cast.Slot))
                         {status.Text = "释放类型与当前轴操作不符"; return;}
                         window.Session.Confirm(cast.At,cast.Slot);
+                        UpdateGuideProgress();
                     });
                 });
             },message=>
@@ -634,9 +743,12 @@ internal sealed partial class MainForm
         if (guideOverlay == null) return;
         var window = guideOverlay;
         guideVision?.Dispose();guideVision=null;
+        recorder.Captured = null;
         guideWasObscured = false;
         recorder.SetMouseCapture(clickEngine.Enabled);
-        document.GuideDisplay = window.SnapshotOptions();
+        var options = window.SnapshotOptions();
+        if (options != document.GuideDisplay) MarkSettingsChanged();
+        document.GuideDisplay = options;
         guideOverlay = null;
         UnregisterGuideKeys();
         window.Close(); window.Dispose();

@@ -17,6 +17,17 @@ internal sealed partial class MainForm
         Add("重来  F9",()=>HandleControlKey(4));
         Add("标记开战零点",MarkBattleStart);
         Add("清除开战零点",()=> {Idle();ReadAxisTiming();ShiftBattleOrigin(0,null);status.Text="已清除开战零点，时间恢复为本轮开始时计时。";});
+        var search = new FlowLayoutPanel { Width = 353, Height = 44, Margin = Padding.Empty };
+        var locate = new AcademyButton { Text = "按时间定位", Width = 116, Height = 36, Margin = new Padding(4) };
+        locate.Click += (_, _) => Guard(LocateByTime);
+        jumpTime.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            Guard(LocateByTime);
+        };
+        search.Controls.AddRange([new Label { Text = "剩余时间", AutoSize = true, Margin = new Padding(7, 12, 3, 0) }, jumpTime, locate]);
+        toolbar.Controls.Add(search);
         panel.Controls.Add(grid);panel.Controls.Add(toolbar);
         grid.CellFormatting+=(_,e)=>
         {
@@ -28,6 +39,10 @@ internal sealed partial class MainForm
     private void SetEditorsReadOnly(bool value)
     {
         grid.ReadOnly=true;
+        hideMoves.Enabled=!value;
+        jumpTime.Enabled=!value;
+        gameOnly.Enabled=!value;
+        restoreRecording.Enabled=!value && previousRecording.HasValue;
         guideText.ReadOnly=value;
         aliasesReadOnly = value;
         foreach (var row in aliasInputs) row.From.ReadOnly = row.To.ReadOnly = value;

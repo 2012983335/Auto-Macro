@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 
 namespace BAAxis;
 
@@ -12,16 +13,23 @@ internal sealed class Runner
     private readonly int limit;
     private readonly Action<AxisEvent> sendInput;
     private readonly Func<Rectangle, Bitmap> captureScreen;
+    private readonly Func<bool>? targetActive;
+    private List<(AxisEvent Event, long At)>? prepared;
     private bool stopped, paused, restart, reopening;
     private bool interrupted;
     private double liveBattleOffset;
     public Action<string>? Status;
     public Action? Finished;
-    public Runner(AxisDocument document, int limit, Action<AxisEvent>? sendInput = null, Func<Rectangle, Bitmap>? captureScreen = null)
+    public long SentCount { get; private set; }
+    public bool NeedsRelease { get { lock (gate) return held.Count != 0; } }
+    public long LateCount { get; private set; }
+    public double MaxDelay { get; private set; }
+    public Runner(AxisDocument document, int limit, Action<AxisEvent>? sendInput = null, Func<Rectangle, Bitmap>? captureScreen = null, Func<bool>? targetActive = null)
     {
         this.document = document; this.limit = limit;
         this.sendInput = sendInput ?? Native.Send;
         this.captureScreen = captureScreen ?? Capture;
+        this.targetActive = targetActive;
         liveBattleOffset=document.BattleStartOffsetMs;
     }
     public string Remaining { get { lock (gate) return clock.Elapsed.TotalMilliseconds < liveBattleOffset ? "前置重开 " + AxisDocument.Format((long)(liveBattleOffset-clock.Elapsed.TotalMilliseconds)) : AxisDocument.Format((long)(AxisDocument.Parse(document.Total)+liveBattleOffset-clock.Elapsed.TotalMilliseconds)); } }
@@ -79,7 +87,12 @@ internal sealed class Runner
         if (e.Action is ActionKind.KeyDown or ActionKind.MouseDown) held[AxisDocument.Identity(e)] = new() { Action = e.Action, Code = e.Code, Extended = e.Extended, X = e.X, Y = e.Y };
         if (e.Action is ActionKind.KeyUp or ActionKind.MouseUp) held.Remove(AxisDocument.Identity(e));
         if (e.Action == ActionKind.Move)
-            foreach (var down in held.Values.Where(x => x.Action == ActionKind.MouseDown)) { down.X = e.X; down.Y = e.Y; }
+            foreach (var down in held.Values)
+                if (down.Action == ActionKind.MouseDown) { down.X = e.X; down.Y = e.Y; }
+    }
+    private void CheckTarget()
+    {
+        if (targetActive?.Invoke() == false) throw new InvalidOperationException("游戏窗口已离开前台，回放已停止。");
     }
     private void Wait(double target)
     {
@@ -92,6 +105,7 @@ internal sealed class Runner
                 if (paused) { Monitor.Wait(gate, 20); continue; }
                 double remaining = target - clock.Elapsed.TotalMilliseconds;
                 if (remaining <= 0) return;
+                if (remaining > 2) CheckTarget();
                 if (remaining > 2) Monitor.Wait(gate, Math.Max(1, (int)Math.Min(remaining - 1, 10)));
             }
             Thread.SpinWait(100);
@@ -108,9 +122,9 @@ internal sealed class Runner
                 if (stopped) throw new OperationCanceledException();
                 if (restart) throw new RestartRequested();
                 if (paused) continue;
-                double actual = clock.Elapsed.TotalMilliseconds;
+                CheckTarget();
                 Send(e);
-                return actual;
+                return clock.Elapsed.TotalMilliseconds;
             }
         }
     }
@@ -137,6 +151,14 @@ internal sealed class Runner
         Status?.Invoke("未出现暂停菜单，已结束循环");
         return false;
     }
+    public List<(AxisEvent Event, long At)> Prepare()
+    {
+        if (document.Events.Count == 0 && document.Skills.Count == 0)
+            throw new ArgumentException("当前轴没有录制操作。请先按 F6 录制，或打开已有动作轴。");
+        if(limit>1 && document.BattleStartOffsetMs<=0)
+            throw new ArgumentException("循环前请录下开头重开操作，并标记开战零点。旧轴可单次执行。");
+        return prepared ??= document.Compile();
+    }
     public void Run()
     {
         var previousPriority=Thread.CurrentThread.Priority;
@@ -153,9 +175,7 @@ internal sealed class Runner
             catch(Exception ex) {Status?.Invoke("日志创建失败："+ex.Message);}
             timerPeriodSet=Native.timeBeginPeriod(1)==0;
             Thread.CurrentThread.Priority=ThreadPriority.AboveNormal;
-            var events=document.Compile();
-            if(limit>1 && document.BattleStartOffsetMs<=0)
-                throw new ArgumentException("循环前请录下开头重开操作，并标记开战零点。旧轴可单次执行。");
+            var events=Prepare();
             long checkAt=document.CheckAt(events);
             int round=1;
             while(round<=limit)
@@ -194,9 +214,13 @@ internal sealed class Runner
                             battleShift=actual-item.At;
                             lock(gate) liveBattleOffset=actual;
                         }
+                        double delay = actual - planned;
+                        SentCount++;
+                        if (delay > 1000d / 60) LateCount++;
+                        MaxDelay = Math.Max(MaxDelay, delay);
                         if(timingLog!=null)
                         {
-                            try {timingLog.WriteLine(FormattableString.Invariant($"{round},{index},{planned:F3},{actual:F3},{actual-planned:F3}"));}
+                            try {WriteTiming(timingLog, round, index, planned, actual, delay);}
                             catch(Exception ex) {Status?.Invoke("日志写入失败："+ex.Message);try {timingLog.Dispose();} catch { } timingLog=null;}
                         }
                         index++;
@@ -224,7 +248,7 @@ internal sealed class Runner
         catch(Exception ex) { Status?.Invoke(ex.Message); }
         finally
         {
-            lock(gate) { try { Release(); } catch(Exception ex) { Status?.Invoke("释放失败，请手动松开键鼠："+ex.Message); } }
+            lock(gate) { try { Release(); } catch(Exception ex) { Status?.Invoke("释放失败，请按 F8 重试或手动松开键鼠。"+ex.Message); } }
             if(timerPeriodSet) Native.timeEndPeriod(1);
             Thread.CurrentThread.Priority=previousPriority;
             try { timingLog?.Dispose(); }
@@ -232,20 +256,35 @@ internal sealed class Runner
             Finished?.Invoke();
         }
     }
+    private static void WriteTiming(StreamWriter log, int round, int index, double planned, double actual, double delay)
+    {
+        Span<char> line = stackalloc char[128];
+        if (line.TryWrite(CultureInfo.InvariantCulture, $"{round},{index},{planned:F3},{actual:F3},{delay:F3}", out int length))
+            log.WriteLine(line[..length]);
+        else throw new IOException("回放日志行过长。");
+    }
     public static Bitmap Capture(Rectangle region)
     {
         var image = new Bitmap(region.Width, region.Height);
-        using var g = Graphics.FromImage(image);
-        g.CopyFromScreen(region.Location, Point.Empty, region.Size);
-        return image;
+        try
+        {
+            using var g = Graphics.FromImage(image);
+            g.CopyFromScreen(region.Location, Point.Empty, region.Size);
+            return image;
+        }
+        catch { image.Dispose(); throw; }
     }
     public static bool Matches(Bitmap a, Bitmap b)
     {
+        if (ReferenceEquals(a, b)) return true;
         if (a.Size != b.Size) return false;
+        var bounds = new Rectangle(Point.Empty, a.Size);
+        using var sample = new PixelRegion(a, bounds);
+        using var frame = new PixelRegion(b, bounds);
         long error = 0, count = 0;
-        for (int y = 0; y < a.Height; y += 2)
-            for (int x = 0; x < a.Width; x += 2)
-            { var p = a.GetPixel(x,y); var q = b.GetPixel(x,y); error += Math.Abs(p.R-q.R)+Math.Abs(p.G-q.G)+Math.Abs(p.B-q.B); count += 3; }
+        for (int y = 0; y < bounds.Height; y += 2)
+            for (int x = 0; x < bounds.Width; x += 2)
+            { var p = sample[x,y]; var q = frame[x,y]; error += Math.Abs(p.R-q.R)+Math.Abs(p.G-q.G)+Math.Abs(p.B-q.B); count += 3; }
         return count > 0 && error / (double)count <= 12;
     }
     private sealed class RestartRequested : Exception;

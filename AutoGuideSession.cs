@@ -1,10 +1,16 @@
 namespace BAAxis;
 
+internal sealed class GuideLineException(int line, string reason) : ArgumentException($"第 {line} 行：{reason}")
+{
+    public int Line { get; } = line;
+}
+
 internal sealed class AutoGuideSession
 {
     internal sealed record Step(string Text, bool Hina, bool Charge, int Count,int StudentId=0,bool Copied=false,int SourceLine=0);
     private sealed record State(int Row, int Part, int Shots, int Required, bool Opening, int HinaSlot=-1);
     private State state = new(0, 0, 0, 1, false);
+    private readonly Stack<State> history = [];
     private long? displayDeadline;
     private readonly HashSet<int> transitions = [];
     private readonly int[] stepLines;
@@ -12,6 +18,8 @@ internal sealed class AutoGuideSession
     public string[] DisplayLines { get; }
     public int Row => state.Row;
     public int Part => state.Part;
+    public int Required => state.Required;
+    public bool CanUndo => history.Count > 0;
     public int DisplayRow { get; private set; }
     public bool Complete => Row >= Steps.Length;
     public bool TransitionBefore(int row) => transitions.Contains(row);
@@ -38,11 +46,19 @@ internal sealed class AutoGuideSession
         stepLines = new int[Steps.Length + 1];
         var display = new List<string>();
         int step = 0;
-        foreach (var line in Steps.GroupBy(item => item.SourceLine))
+        for (int i = 0; i < source.Length; i++)
         {
+            string line = source[i].Trim();
+            if (step >= Steps.Length || Steps[step].SourceLine != i + 1)
+            {
+                // The parser attaches a standalone remark to the preceding operation.
+                if (display.Count > 0 && (line.StartsWith('（') || line.StartsWith('(')))
+                    display[^1] += " " + line;
+                continue;
+            }
             if (stepTransitions.Contains(step)) transitions.Add(display.Count);
-            foreach (var _ in line) stepLines[step++] = display.Count;
-            display.Add(source[line.Key - 1].Trim());
+            while (step < Steps.Length && Steps[step].SourceLine == i + 1) stepLines[step++] = display.Count;
+            display.Add(line);
         }
         stepLines[step] = display.Count;
         if (stepTransitions.Contains(step)) transitions.Add(display.Count);
@@ -63,12 +79,13 @@ internal sealed class AutoGuideSession
         bool opening = step.Hina && shots == 0;
         int required = step.Hina ? (opening ? 1 : 0) + Math.Max(opening ? 0 : 1, step.Count) : Math.Max(1, step.Count);
         if (step.Hina && !opening && required > shots)
-            throw new ArgumentException($"第 {row + 1} 行要求的礼奈枪数超过剩余枪数。");
+            throw new GuideLineException(step.SourceLine, "礼奈枪数超过剩余枪数。");
         return new(row, 0, shots, required, opening);
     }
     public void Confirm(long now,int slot=-1)
     {
         if (Complete) return;
+        history.Push(state);
         int shots = state.Shots;
         if (Steps[Row].Hina) shots = state.Opening && Part == 0 ? 3 : shots - 1;
         int hinaSlot=Steps[Row].Hina && state.Opening && Part==0?slot:state.HinaSlot;
@@ -79,8 +96,25 @@ internal sealed class AutoGuideSession
         state = next;
         if (lineDone) displayDeadline ??= now + 500;
     }
+    public bool Adjust(bool forward)
+    {
+        if (forward)
+        {
+            if (Complete) return false;
+            Confirm(0);
+        }
+        else
+        {
+            if (!history.TryPop(out var previous)) return false;
+            state = previous;
+        }
+        DisplayRow = stepLines[Row];
+        displayDeadline = null;
+        return true;
+    }
     public void Reset()
     {
+        history.Clear();
         state = Enter(0, 0); DisplayRow = 0; displayDeadline = null;
     }
     public bool Tick(long now)

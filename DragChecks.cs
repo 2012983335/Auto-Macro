@@ -8,8 +8,6 @@ internal sealed partial class MainForm
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint window, out DragRect rect);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] private static extern nint WindowFromPoint(long point);
-    [DllImport("user32.dll")] private static extern nint GetAncestor(nint window, uint flags);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(nint window, nint above, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint window);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint window);
@@ -229,7 +227,7 @@ internal sealed partial class MainForm
             const int edge = 4;
             start = vertical ? new Point(bounds.Left + 160, bounds.Bottom - edge) : new Point(bounds.Right - edge, bounds.Top + 160);
         }
-        nint target = GetAncestor(WindowFromPoint((uint)start.X | ((long)start.Y << 32)), 2);
+        nint target = Native.RootWindowAt(start);
         if (target != handle)
         {
             throw new InvalidOperationException($"Drag point is not on the test window: {name} {start}, hit {target}, expected {handle}, visible {IsWindowVisible(handle)}, top {GetWindow(handle, 0)}, above {GetWindow(handle, 3)}, bounds {bounds.Left},{bounds.Top},{bounds.Right},{bounds.Bottom}");
@@ -249,7 +247,7 @@ internal sealed partial class MainForm
                 bool pressed = false;
                 try
                 {
-                    if (GetAncestor(WindowFromPoint((uint)start.X | ((long)start.Y << 32)), 2) != handle)
+                    if (Native.RootWindowAt(start) != handle)
                         throw new InvalidOperationException("The test window lost the drag point before the click.");
                     Native.Send(new AxisEvent { Action = ActionKind.MouseDown, Code = "Left", X = start.X, Y = start.Y });
                     pressed = true;

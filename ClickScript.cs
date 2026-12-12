@@ -29,9 +29,9 @@ internal static class ClickScript
             started := 0
             pressed := Map()
             OnExit Stop
-            SetTimer Tick, 5
 
             """).AppendLine();
+        var releaseKeys = new HashSet<string>();
         for (int i = 0; i < rules.Count; i++)
         {
             var rule = rules[i];
@@ -61,6 +61,7 @@ internal static class ClickScript
             });
             string hotkey = "~" + (key.StartsWith("vk", StringComparison.Ordinal) ? "$" : "") + mods + key;
             script.AppendLine($"Hotkey \"{hotkey}\", Activate.Bind({i + 1}, \"{key}\", [{releaseMods}], {(int)rule.Mode}, \"{process}\", {rule.Period.ToString(CultureInfo.InvariantCulture)}, [{string.Join(", ", actions)}])");
+            if (releaseKeys.Add(key)) script.AppendLine($"Hotkey \"~*{key} Up\", TriggerUp.Bind(\"{key}\")");
         }
         return script.AppendLine("""
 
@@ -79,14 +80,21 @@ internal static class ClickScript
                 active := {id: id, key: key, mods: mods, mode: mode, process: process, period: period, actions: actions}
                 step := 1
                 started := due := DllCall("GetTickCount64", "UInt64")
+                SetTimer Tick, 5
+                Tick()
+            }
+
+            TriggerUp(key, *) {
+                Critical
+                if pressed.Has(key)
+                    pressed.Delete(key)
+                if active && active.mode = 0 && active.key = key
+                    Stop()
             }
 
             Tick() {
                 global active, step, due, started, held
                 Critical
-                for key in pressed.Clone()
-                    if !GetKeyState(key, "P")
-                        pressed.Delete(key)
                 if !active
                     return
                 if active.process != "" && !WinActive("ahk_exe " active.process) {
@@ -140,6 +148,7 @@ internal static class ClickScript
 
             Stop(*) {
                 global active
+                SetTimer Tick, 0
                 active := 0
                 Release()
             }

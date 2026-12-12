@@ -10,6 +10,18 @@ internal static class Native
     public const nuint ClickMarker = 0x42414143;
     [DllImport("user32.dll")] internal static extern uint MapVirtualKey(uint key, uint type);
     [DllImport("user32.dll")] internal static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint window, uint flags);
+    internal static nint RootWindowAt(Point point) => GetAncestor(WindowFromPoint(point), 2);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
+    internal static string ForegroundProcessName(nint window)
+    {
+        if (window == 0 || GetWindowThreadProcessId(window, out uint id) == 0) return "";
+        try { using var process = System.Diagnostics.Process.GetProcessById((int)id); return process.ProcessName; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception) { return ""; }
+    }
+    internal static bool IsGameWindow(nint window) => ForegroundProcessName(window).Equals("BlueArchive", StringComparison.OrdinalIgnoreCase);
     [StructLayout(LayoutKind.Sequential)] public struct Input { public uint Type; public InputUnion Data; }
     [StructLayout(LayoutKind.Explicit)] public struct InputUnion
     {
@@ -32,6 +44,9 @@ internal static class Native
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern nint GetModuleHandle(string? name);
     [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint milliseconds);
     [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint milliseconds);
+
+    [ThreadStatic] private static Input[]? sendBuffer;
+    private static readonly int InputSize = Marshal.SizeOf<Input>();
 
     public static void Send(AxisEvent e) => Send(e, Marker);
 
@@ -57,7 +72,9 @@ internal static class Native
             var desktop = SystemInformation.VirtualScreen;
             input.Data.Mouse = new() { X = (int)Math.Round((e.X - desktop.Left) * 65535.0 / (desktop.Width - 1)), Y = (int)Math.Round((e.Y - desktop.Top) * 65535.0 / (desktop.Height - 1)), Flags = flags, Data = data, Extra = marker };
         }
-        if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1)
+        var inputs = sendBuffer ??= new Input[1];
+        inputs[0] = input;
+        if (SendInput(1, inputs, InputSize) != 1)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "输入发送失败，请检查游戏与软件权限等级。");
     }
 }
@@ -68,6 +85,7 @@ internal sealed class Recorder : IDisposable
     private readonly nint keyboardHandle;
     private nint mouseHandle;
     public Action<AxisEvent>? Captured;
+    public bool SkippedKeyboardInput;
     public Action<int>? ControlKey;
     public Func<Keys, bool, bool>? PhysicalTrigger;
 
@@ -108,8 +126,12 @@ internal sealed class Recorder : IDisposable
                 return 1;
             }
             bool trigger = (k.Flags & 0x10) == 0 && PhysicalTrigger?.Invoke((Keys)k.Vk, (k.Flags & 128) == 0) == true;
-            if (!trigger && k.Extra != Native.Marker && k.Vk is not (>= 0x75 and <= 0x78))
-                Captured?.Invoke(new() { Action = (k.Flags & 128) != 0 ? ActionKind.KeyUp : ActionKind.KeyDown, Code = k.Scan.ToString(), Extended = (k.Flags & 1) != 0 });
+            if (Captured != null && !trigger && k.Extra != Native.Marker && k.Vk is not (>= 0x75 and <= 0x78))
+            {
+                // VK_PACKET carries a Unicode character, not a physical scan code.
+                if (k.Vk == 0xE7 || k.Scan is 0 or > 255) SkippedKeyboardInput = true;
+                else Captured(new() { Action = (k.Flags & 128) != 0 ? ActionKind.KeyUp : ActionKind.KeyDown, Code = k.Scan.ToString(), Extended = (k.Flags & 1) != 0 });
+            }
         }
         return Native.CallNextHookEx(0, code, message, data);
     }

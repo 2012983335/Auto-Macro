@@ -32,10 +32,14 @@ internal static class StudentNames
     internal static Dictionary<string,StudentName> ResolveAliases(IEnumerable<StudentAlias>? aliases)
     {
         var targets=new Dictionary<string,string>();
+        int row = 0;
         foreach(var alias in aliases??[])
         {
+            row++;
             string from=Normalize(alias.From??""),to=Normalize(alias.To??"");
-            if(from.Length==0 || to.Length==0) throw new ArgumentException("名字映射的 A 和 B 都需要填写。");
+            if(from.Length==0 || to.Length==0) throw new ArgumentException($"名字映射第 {row} 行的 A 和 B 都需要填写。");
+            if (targets.TryGetValue(from, out var previous) && previous != to)
+                throw new ArgumentException($"名字映射第 {row} 行的「{alias.From}」与前面的目标「{previous}」冲突。");
             targets[from]=to;
         }
         var resolved=new Dictionary<string,StudentName>();
@@ -58,7 +62,9 @@ internal static class StudentNames
     private static (StudentName Student,int Length)? MatchCustom(string text,Dictionary<string,StudentName> aliases)
     {
         if (aliases.Count == 0) return Match(text);
-        string? custom=aliases.Keys.Where(key=>text.StartsWith(key,StringComparison.Ordinal)).OrderByDescending(key=>key.Length).FirstOrDefault();
+        string? custom=null;
+        foreach(var alias in aliases.Keys)
+            if(alias.Length > (custom?.Length ?? 0) && text.StartsWith(alias,StringComparison.Ordinal)) custom=alias;
         // A user mapping overrides the same built-in name. Longer names still win.
         int builtInLength=0;
         if(text.Length>0 && Keys.TryGetValue(text[0],out var keys))
@@ -151,7 +157,7 @@ internal static class StudentNames
                     result.Add(new(display,id==10086,id==10134 && count>0,count,id,copied,lineNumber));
                 }
             }
-            catch(ArgumentException ex){throw new ArgumentException($"第 {lineNumber} 行：{ex.Message}");}
+            catch(ArgumentException ex){throw new GuideLineException(lineNumber, ex.Message);}
         }
         return result.ToArray();
     }

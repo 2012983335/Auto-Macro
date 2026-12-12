@@ -115,7 +115,7 @@ internal sealed class ClickRuleEditor : Form
     private void SetKey(Keys value)
     {
         hotkey = value;
-        trigger.Text = value.ToString();
+        trigger.Text = MainForm.ShortcutName((int)value);
     }
 
     private void Synchronize(bool fromRate)

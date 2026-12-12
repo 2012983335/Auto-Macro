@@ -31,6 +31,7 @@ internal sealed partial class MainForm
             if (activeAlias.From.Text.Trim().Length == 0 && activeAlias.To.Text.Trim().Length == 0) return;
             remaining.RemoveAt(index);
             LoadAliasInputs(remaining);
+            MarkAxisChanged();
         });
         check.Click += async (_, _) =>
         {
@@ -59,7 +60,7 @@ internal sealed partial class MainForm
         var inputs = new AliasInputs(Input(from), Input(to));
         foreach (var input in new[] { inputs.From, inputs.To })
         {
-            input.TextChanged += (_, _) => aliasesEdited = true;
+            input.TextChanged += (_, _) => { aliasesEdited = true; MarkAxisChanged(); };
             input.Enter += (_, _) => activeAlias = inputs;
             input.LostFocus += (_, _) =>
             {
